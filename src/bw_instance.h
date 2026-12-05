@@ -37,6 +37,9 @@ void bw_instance_clear_detached(const char *state_dir);
 /* Send SIGTERM, wait briefly, then SIGKILL and reap child. */
 void bw_instance_stop_child(pid_t pid);
 
+/* Create directory and parents (like mkdir -p) with the given mode on the leaf. */
+bool bw_instance_mkdir_p(const char *dir, mode_t mode);
+
 /* Discover an executable across env_override -> $PATH -> NULL-terminated fallbacks. */
 bool bw_find_executable(const char *env_override, const char *name,
                         const char *const *fallbacks, char *out, size_t cap);

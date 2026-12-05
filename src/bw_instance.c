@@ -10,7 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static bool mkdir_p_mode(const char *dir, mode_t mode) {
+bool bw_instance_mkdir_p(const char *dir, mode_t mode) {
     char *copy = bw_strdup(dir);
     if (!copy) return false;
     for (char *p = copy + 1; *p; p++) {
@@ -57,7 +57,7 @@ static bool write_number_file(const char *path, long value) {
     if (slash) {
         *slash = '\0';
         if (mkdir(copy, 0700) != 0 && errno == ENOENT) {
-            mkdir_p_mode(copy, 0700);
+            bw_instance_mkdir_p(copy, 0700);
             chmod(copy, 0700);
         }
     }

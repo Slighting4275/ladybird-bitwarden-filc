@@ -50,6 +50,16 @@ void bw_gui_build_rows(const bw_vault_t *vault,
                        size_t *out_row_count,
                        size_t *out_tab_match_count);
 
+/* Builds TUI rows: when search_query is empty, places score-ranked tab matches first
+   (URL or window-title fallback) followed by the remaining vault items; when search_query
+   is non-empty, returns vault search matches. */
+void bw_gui_build_tui_rows(const bw_vault_t *vault,
+                           const char *tab_url,
+                           const char *window_title,
+                           const char *search_query,
+                           gui_row_t **out_rows,
+                           size_t *out_row_count);
+
 /* Preserves an unmodified truncated field from the original cipher when saving edits. */
 const char *bw_gui_resolve_truncated(const char *orig, const char *edited,
                                      size_t buf_cap, bool was_truncated);

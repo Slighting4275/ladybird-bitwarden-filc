@@ -41,15 +41,9 @@ static bool run_exec_wait(const char *const argv[]) {
     return waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
-static bool mkdir_p(const char *dir) {
-    char *copy = bw_strdup(dir);
-    if (!copy) return false;
-    for (char *p = copy + 1; *p; p++) {
-        if (*p == '/') { *p = '\0'; mkdir(copy, 0755); *p = '/'; }
-    }
-    bool ok = (mkdir(copy, 0755) == 0 || errno == EEXIST);
-    free(copy);
-    return ok;
+static bool has_display(void) {
+    const char *d = getenv("DISPLAY");
+    return d && d[0];
 }
 
 typedef struct {
@@ -62,7 +56,7 @@ static bool watch_probe_x11(void *ctx, uint32_t *out_xid, bool *out_ready) {
     watch_posix_ctx_t *p = (watch_posix_ctx_t *)ctx;
     *out_ready = false;
     *out_xid = 0;
-    if (!getenv("DISPLAY")) return false;
+    if (!has_display()) return false;
     if (!p->x11) p->x11 = bw_x11_connect(NULL, 0);
     if (!p->x11) return false;
     *out_ready = true;
@@ -169,7 +163,7 @@ static int cmd_install(const char *self_exe) {
     /* 1. Install systemd --user watcher service so extension ALWAYS starts/stops with Ladybird */
     char svc_dir[512], svc_path[560];
     snprintf(svc_dir, sizeof(svc_dir), "%s/.config/systemd/user", home);
-    mkdir_p(svc_dir);
+    bw_instance_mkdir_p(svc_dir, 0755);
     snprintf(svc_path, sizeof(svc_path), "%s/ladybird-bw.service", svc_dir);
 
     const char *disp = getenv("DISPLAY");
@@ -220,7 +214,7 @@ static int cmd_install(const char *self_exe) {
         if (stat(launcher_src, &st) == 0) {
             char bin_dir[512], bin_dst[560];
             snprintf(bin_dir, sizeof(bin_dir), "%s/.local/bin", home);
-            mkdir_p(bin_dir);
+            bw_instance_mkdir_p(bin_dir, 0755);
             snprintf(bin_dst, sizeof(bin_dst), "%s/ladybird", bin_dir);
             unlink(bin_dst);
             if (symlink(launcher_src, bin_dst) == 0) {
@@ -228,7 +222,7 @@ static int cmd_install(const char *self_exe) {
             }
             char app_dir[512], desk_path[560];
             snprintf(app_dir, sizeof(app_dir), "%s/.local/share/applications", home);
-            mkdir_p(app_dir);
+            bw_instance_mkdir_p(app_dir, 0755);
             snprintf(desk_path, sizeof(desk_path), "%s/org.ladybird.Ladybird.desktop", app_dir);
             FILE *df = fopen(desk_path, "w");
             if (df) {
@@ -257,7 +251,7 @@ static int cmd_install(const char *self_exe) {
         /* Non-systemd Linux distros (Alpine, Void, OpenRC, Artix, etc.): install XDG autostart entry. */
         char auto_dir[512], auto_path[560];
         snprintf(auto_dir, sizeof(auto_dir), "%s/.config/autostart", home);
-        mkdir_p(auto_dir);
+        bw_instance_mkdir_p(auto_dir, 0755);
         snprintf(auto_path, sizeof(auto_path), "%s/ladybird-bw.desktop", auto_dir);
         FILE *af = fopen(auto_path, "w");
         if (af) {
@@ -448,7 +442,7 @@ static int cmd_login(int argc, char **argv, const char *db_path) {
                     prov = lres.two_factor_providers[ci - 1];
             }
         }
-        if (prov == 1) {
+        if (prov == BW_2FA_EMAIL) {
             char eerr[256] = {0};
             if (bw_session_send_email_2fa(server, email_arg, pw_buf, eerr, sizeof(eerr)))
                 fprintf(stderr, "Sent a login code to %s.\n", email_arg);
@@ -579,7 +573,7 @@ int main(int argc, char **argv) {
                 if (kfd > 2) { gopts.key_link = true; gopts.key_fd = kfd; }
             }
         }
-        if (!getenv("DISPLAY")) {
+        if (!has_display()) {
             /* Pure Wayland (no XWayland) or headless terminal: fall back to the ncurses TUI. */
             bw_vault_t vault;
             bw_vault_init(&vault);
@@ -744,7 +738,7 @@ int main(int argc, char **argv) {
         bw_lb_conn_t lb;
         bw_lb_init(&lb);
 
-        if (use_tui || !getenv("DISPLAY")) {
+        if (use_tui || !has_display()) {
             if (!unlock_from_store(&vault, db_path, NULL, err, sizeof(err))) {
                 fprintf(stderr, "Error: %s\n", err);
                 rc = 1;
@@ -794,7 +788,7 @@ int main(int argc, char **argv) {
         bw_vault_init(&vault);
         bw_lb_conn_t lb;
         bw_lb_init(&lb);
-        if (use_tui || !getenv("DISPLAY")) {
+        if (use_tui || !has_display()) {
             bool conn_ok = wd_port > 0
                                ? bw_lb_connect_webdriver(&lb, host, wd_port, session_id)
                                : bw_lb_connect_devtools(&lb, host, dt_port);

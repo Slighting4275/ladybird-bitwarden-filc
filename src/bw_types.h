@@ -45,6 +45,13 @@ typedef enum {
     BW_FIELD_LINKED = 3
 } bw_field_type_t;
 
+typedef enum {
+    BW_2FA_NONE = -1,
+    BW_2FA_AUTHENTICATOR = 0,
+    BW_2FA_EMAIL = 1,
+    BW_2FA_YUBIKEY = 3
+} bw_2fa_provider_t;
+
 typedef struct {
     bw_kdf_type_t kdf;
     int iterations;

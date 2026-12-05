@@ -72,7 +72,9 @@ void bw_gui_text_backspace(char *buf, size_t cap, size_t *cursor_pos, bool *sele
     if (*cursor_pos > len) *cursor_pos = len;
     if (*cursor_pos > 0) {
         size_t prev = bw_utf8_prev_boundary(buf, *cursor_pos);
+        size_t removed = *cursor_pos - prev;
         memmove(buf + prev, buf + *cursor_pos, len - *cursor_pos + 1);
+        bw_memzero(buf + (len - removed) + 1, removed);
         *cursor_pos = prev;
     }
 }
@@ -87,7 +89,9 @@ void bw_gui_text_delete(char *buf, size_t cap, size_t *cursor_pos, bool *select_
     if (*cursor_pos > len) *cursor_pos = len;
     if (*cursor_pos < len) {
         size_t next = bw_utf8_next_boundary(buf, len, *cursor_pos);
+        size_t removed = next - *cursor_pos;
         memmove(buf + *cursor_pos, buf + next, len - next + 1);
+        bw_memzero(buf + (len - removed) + 1, removed);
     }
 }
 
@@ -156,6 +160,53 @@ void bw_gui_build_rows(const bw_vault_t *vault,
     }
 
     free(is_match);
+    *out_rows = rows;
+    *out_row_count = n;
+}
+
+void bw_gui_build_tui_rows(const bw_vault_t *vault,
+                           const char *tab_url,
+                           const char *window_title,
+                           const char *search_query,
+                           gui_row_t **out_rows,
+                           size_t *out_row_count) {
+    *out_rows = NULL;
+    *out_row_count = 0;
+    if (!vault || !vault->unlocked || vault->cipher_count == 0) return;
+
+    if (search_query && search_query[0]) {
+        size_t ignored = 0;
+        bw_gui_build_rows(vault, tab_url, window_title, false, true, search_query, FILTER_ALL,
+                          out_rows, out_row_count, &ignored);
+        return;
+    }
+
+    bool *seen = calloc(vault->cipher_count, sizeof(bool));
+    gui_row_t *rows = calloc(vault->cipher_count, sizeof(*rows));
+    if (!rows) { free(seen); return; }
+    size_t n = 0;
+
+    bw_match_t *m = NULL;
+    size_t mc = 0;
+    if (tab_url && tab_url[0]) mc = bw_vault_match_url(vault, tab_url, &m);
+    else if (window_title && window_title[0]) mc = bw_vault_match_title(vault, window_title, &m);
+    for (size_t i = 0; i < mc; i++) {
+        rows[n].cipher_idx = m[i].cipher_index;
+        rows[n].is_tab_match = true;
+        rows[n].score = m[i].score;
+        if (seen) seen[m[i].cipher_index] = true;
+        n++;
+    }
+    free(m);
+
+    for (size_t i = 0; i < vault->cipher_count; i++) {
+        if (seen && seen[i]) continue;
+        rows[n].cipher_idx = i;
+        rows[n].is_tab_match = false;
+        rows[n].score = 0;
+        n++;
+    }
+    free(seen);
     *out_rows = rows;
     *out_row_count = n;
 }
@@ -301,7 +352,7 @@ void bw_gui_2fa_apply_challenge(bool was_on_tfa,
     }
     int next = (was_on_tfa && prev_offered) ? prev : (n > 0 ? out_providers[0] : 0);
     if (io_chosen_provider) *io_chosen_provider = next;
-    if (out_should_send_email) *out_should_send_email = (!was_on_tfa && next == 1);
+    if (out_should_send_email) *out_should_send_email = (!was_on_tfa && next == BW_2FA_EMAIL);
 }
 
 void bw_gui_gen_push_history(char gen_current[GEN_HIST_BUF],

@@ -44,13 +44,18 @@ static bool pipe_to_exec(const char *const argv[], const char *text) {
     return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
+static bool has_env(const char *name) {
+    const char *v = getenv(name);
+    return v && v[0];
+}
+
 bool bw_clipboard_copy(const char *text) {
     if (!text) return false;
-    if (getenv("WAYLAND_DISPLAY")) {
+    if (has_env("WAYLAND_DISPLAY")) {
         const char *wl[] = { "wl-copy", NULL };
         if (pipe_to_exec(wl, text)) return true;
     }
-    if (getenv("DISPLAY")) {
+    if (has_env("DISPLAY")) {
         const char *xc[] = { "xclip", "-selection", "clipboard", NULL };
         if (pipe_to_exec(xc, text)) return true;
         const char *xs[] = { "xsel", "--clipboard", "--input", NULL };

@@ -1742,6 +1742,37 @@ static void test_round3_deepenings(void) {
     bw_gui_gen_push_history(gcur, ghist, &ghcnt, "second-pw");
     CHECK(ghcnt == 1 && strcmp(gcur, "second-pw") == 0 && strcmp(ghist[0], "first-pw") == 0,
           "gui_state: generator history shifts previous password");
+
+    /* 4. Secret zeroing on backspace/delete + TUI score-ordered row projection */
+    char sbuf[16] = "secret";
+    size_t scur = 6;
+    bool ssel = false;
+    bw_gui_text_backspace(sbuf, sizeof(sbuf), &scur, &ssel);
+    CHECK(strcmp(sbuf, "secre") == 0 && sbuf[6] == '\0',
+          "gui_state: backspace zeroes vacated trailing secret byte");
+    scur = 0;
+    bw_gui_text_delete(sbuf, sizeof(sbuf), &scur, &ssel);
+    CHECK(strcmp(sbuf, "ecre") == 0 && sbuf[5] == '\0',
+          "gui_state: delete zeroes vacated trailing secret byte");
+
+    bw_vault_t tv;
+    bw_vault_init(&tv);
+    tv.unlocked = true;
+    bw_login_uri_t u_dom[1] = { { .uri = "https://github.com/other", .match_type = BW_URI_MATCH_DOMAIN } };
+    bw_login_uri_t u_ex[1]  = { { .uri = "https://github.com/login", .match_type = BW_URI_MATCH_EXACT } };
+    bw_cipher_t tc[2];
+    memset(tc, 0, sizeof(tc));
+    tc[0].type = BW_CIPHER_LOGIN; tc[0].name = "BaseDomain"; tc[0].uris = u_dom; tc[0].uri_count = 1;
+    tc[1].type = BW_CIPHER_LOGIN; tc[1].name = "ExactMatch"; tc[1].uris = u_ex;  tc[1].uri_count = 1;
+    tv.ciphers = tc; tv.cipher_count = 2;
+    gui_row_t *trows = NULL;
+    size_t trows_n = 0;
+    bw_gui_build_tui_rows(&tv, "https://github.com/login", NULL, "", &trows, &trows_n);
+    CHECK(trows_n == 2 && trows[0].cipher_idx == 1 && trows[0].score > trows[1].score,
+          "gui_state: TUI row projection ranks exact match above base domain");
+    free(trows);
+    tv.ciphers = NULL; tv.cipher_count = 0;
+    bw_vault_free(&tv);
 }
 
 int main(void) {

@@ -14,29 +14,15 @@
 #include <string.h>
 #include <time.h>
 
-/* Rebuild the visible rows via shared bw_gui_state (with URL + window-title matching),
-   placing tab-matched rows first when no search query is active. */
+/* Rebuild the visible rows via shared bw_gui_state (score-ranked tab matches first
+   when query is empty, with URL + window-title fallback matching). */
 static void refresh_rows(const bw_vault_t *vault, const char *tab_url, const char *win_title,
                          const char *query, gui_row_t **rows, size_t *row_count,
                          size_t *selected, size_t *scroll_top) {
     free(*rows);
     *rows = NULL;
     *row_count = 0;
-    size_t match_cnt = 0;
-    bw_gui_build_rows(vault, tab_url, win_title, false, true, query, FILTER_ALL,
-                      rows, row_count, &match_cnt);
-    if ((!query || !query[0]) && *rows && *row_count > 1 && match_cnt > 0) {
-        gui_row_t *ordered = calloc(*row_count, sizeof(*ordered));
-        if (ordered) {
-            size_t k = 0;
-            for (size_t i = 0; i < *row_count; i++)
-                if ((*rows)[i].is_tab_match) ordered[k++] = (*rows)[i];
-            for (size_t i = 0; i < *row_count; i++)
-                if (!(*rows)[i].is_tab_match) ordered[k++] = (*rows)[i];
-            free(*rows);
-            *rows = ordered;
-        }
-    }
+    bw_gui_build_tui_rows(vault, tab_url, win_title, query, rows, row_count);
     *selected = 0;
     *scroll_top = 0;
 }

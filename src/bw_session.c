@@ -26,6 +26,7 @@ static char *derive_pw_hash(const char *password, const char *email, const bw_kd
                             char *err_buf, size_t err_cap) {
     uint8_t mk[BW_KEY_LEN];
     if (!bw_derive_master_key(password, email, kdf, mk)) {
+        bw_memzero(mk, sizeof(mk));
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "Master key derivation failed.");
         return NULL;
     }

@@ -1196,7 +1196,7 @@ static void draw_popup(bw_x11_surface_t *s, gui_state_t *g, const bw_vault_t *va
                 detail_kv_t kvs[DETAIL_KV_MAX];
                 size_t kvn = bw_gui_collect_identity_fields(sel, kvs);
                 kvn += bw_gui_collect_extra_fields(sel, kvs + kvn, DETAIL_KV_MAX - kvn);
-                size_t pages = kvn > 0 ? (kvn + 3) / 4 : 1;
+                size_t pages = bw_gui_detail_page_count(kvn, 4);
                 g->detail_page_count = pages;
                 if (g->detail_page >= pages) g->detail_page = 0;
 
@@ -1241,7 +1241,7 @@ static void draw_popup(bw_x11_surface_t *s, gui_state_t *g, const bw_vault_t *va
                 const char *nt = (sel->notes && sel->notes[0]) ? sel->notes : "(empty note)";
                 size_t starts[64], lens[64];
                 size_t lcnt = wrap_utf8_lines(nt, &c, 12, dw, starts, lens, 64);
-                size_t pages = lcnt > 0 ? (lcnt + 3) / 4 : 1;
+                size_t pages = bw_gui_detail_page_count(lcnt, 4);
                 g->detail_page_count = pages;
                 if (g->detail_page >= pages) g->detail_page = 0;
 

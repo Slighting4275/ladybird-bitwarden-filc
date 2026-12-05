@@ -78,27 +78,33 @@ bw_refresh_status_t bw_api_refresh_token(const char *server_url,
                                          char **out_refresh_token,
                                          char *err_buf, size_t err_cap);
 
-bool bw_api_sync(const char *server_url,
-                 const char *access_token,
-                 char **out_sync_json,
-                 char *err_buf, size_t err_cap);
+typedef enum {
+    BW_API_OK = 0,
+    BW_API_ERR = 1,
+    BW_API_UNAUTHORIZED = 2
+} bw_api_status_t;
 
-bool bw_api_create_login_cipher(const char *server_url,
-                                const char *access_token,
-                                const bw_symkey_t *user_key,
-                                const bw_login_draft_t *draft,
-                                char *err_buf, size_t err_cap);
+bw_api_status_t bw_api_sync(const char *server_url,
+                            const char *access_token,
+                            char **out_sync_json,
+                            char *err_buf, size_t err_cap);
 
-bool bw_api_update_login_cipher(const char *server_url,
-                                const char *access_token,
-                                const bw_symkey_t *user_key,
-                                const bw_cipher_t *orig,
-                                const bw_login_draft_t *draft,
-                                char *err_buf, size_t err_cap);
+bw_api_status_t bw_api_create_login_cipher(const char *server_url,
+                                           const char *access_token,
+                                           const bw_symkey_t *user_key,
+                                           const bw_login_draft_t *draft,
+                                           char *err_buf, size_t err_cap);
 
-bool bw_api_soft_delete_cipher(const char *server_url,
-                               const char *access_token,
-                               const char *cipher_id,
-                               char *err_buf, size_t err_cap);
+bw_api_status_t bw_api_update_login_cipher(const char *server_url,
+                                           const char *access_token,
+                                           const bw_symkey_t *user_key,
+                                           const bw_cipher_t *orig,
+                                           const bw_login_draft_t *draft,
+                                           char *err_buf, size_t err_cap);
+
+bw_api_status_t bw_api_soft_delete_cipher(const char *server_url,
+                                          const char *access_token,
+                                          const char *cipher_id,
+                                          char *err_buf, size_t err_cap);
 
 #endif

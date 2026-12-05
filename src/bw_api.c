@@ -524,11 +524,11 @@ bw_refresh_status_t bw_api_refresh_token(const char *server_url,
     return BW_REFRESH_OK;
 }
 
-bool bw_api_sync(const char *server_url,
-                 const char *access_token,
-                 char **out_sync_json,
-                 char *err_buf, size_t err_cap) {
-    if (!access_token || !out_sync_json) return false;
+bw_api_status_t bw_api_sync(const char *server_url,
+                            const char *access_token,
+                            char **out_sync_json,
+                            char *err_buf, size_t err_cap) {
+    if (!access_token || !out_sync_json) return BW_API_ERR;
     char api_base[512], id_base[512];
     bw_api_resolve_urls(server_url, api_base, sizeof(api_base), id_base, sizeof(id_base));
     char url[600];
@@ -539,17 +539,18 @@ bool bw_api_sync(const char *server_url,
     if (!ok) {
         if (err_buf) snprintf(err_buf, err_cap, "sync failed: %s", resp.error);
         bw_http_resp_free(&resp);
-        return false;
+        return BW_API_ERR;
     }
     if (resp.http_status < 200 || resp.http_status >= 300) {
+        bw_api_status_t st = (resp.http_status == 401) ? BW_API_UNAUTHORIZED : BW_API_ERR;
         if (err_buf) snprintf(err_buf, err_cap, "sync HTTP %ld: %.160s", resp.http_status, resp.body);
         bw_http_resp_free(&resp);
-        return false;
+        return st;
     }
     *out_sync_json = resp.body;
     resp.body = NULL;
     bw_http_resp_free(&resp);
-    return true;
+    return BW_API_OK;
 }
 
 static char *build_login_cipher_json(const bw_symkey_t *user_key,
@@ -667,14 +668,14 @@ static char *build_login_cipher_json(const bw_symkey_t *user_key,
     return body.oom ? (bw_sb_free(&body), (char *)NULL) : body.buf;
 }
 
-bool bw_api_create_login_cipher(const char *server_url,
-                                const char *access_token,
-                                const bw_symkey_t *user_key,
-                                const bw_login_draft_t *draft,
-                                char *err_buf, size_t err_cap) {
-    if (!access_token || !user_key || !user_key->valid || !draft || !draft->name) return false;
+bw_api_status_t bw_api_create_login_cipher(const char *server_url,
+                                           const char *access_token,
+                                           const bw_symkey_t *user_key,
+                                           const bw_login_draft_t *draft,
+                                           char *err_buf, size_t err_cap) {
+    if (!access_token || !user_key || !user_key->valid || !draft || !draft->name) return BW_API_ERR;
     char *body = build_login_cipher_json(user_key, NULL, draft);
-    if (!body) return false;
+    if (!body) return BW_API_ERR;
 
     char api_base[512], id_base[512];
     bw_api_resolve_urls(server_url, api_base, sizeof(api_base), id_base, sizeof(id_base));
@@ -686,24 +687,25 @@ bool bw_api_create_login_cipher(const char *server_url,
     bw_memzero(body, strlen(body));
     free(body);
     if (!ok || resp.http_status < 200 || resp.http_status >= 300) {
+        bw_api_status_t st = (ok && resp.http_status == 401) ? BW_API_UNAUTHORIZED : BW_API_ERR;
         if (err_buf) snprintf(err_buf, err_cap, "create cipher HTTP %ld: %.140s",
                               resp.http_status, resp.error[0] ? resp.error : (resp.body ? resp.body : ""));
         bw_http_resp_free(&resp);
-        return false;
+        return st;
     }
     bw_http_resp_free(&resp);
-    return true;
+    return BW_API_OK;
 }
 
-bool bw_api_update_login_cipher(const char *server_url,
-                                const char *access_token,
-                                const bw_symkey_t *user_key,
-                                const bw_cipher_t *orig,
-                                const bw_login_draft_t *draft,
-                                char *err_buf, size_t err_cap) {
-    if (!access_token || !user_key || !user_key->valid || !orig || !orig->id || !draft || !draft->name) return false;
+bw_api_status_t bw_api_update_login_cipher(const char *server_url,
+                                           const char *access_token,
+                                           const bw_symkey_t *user_key,
+                                           const bw_cipher_t *orig,
+                                           const bw_login_draft_t *draft,
+                                           char *err_buf, size_t err_cap) {
+    if (!access_token || !user_key || !user_key->valid || !orig || !orig->id || !draft || !draft->name) return BW_API_ERR;
     char *body = build_login_cipher_json(user_key, orig, draft);
-    if (!body) return false;
+    if (!body) return BW_API_ERR;
 
     char api_base[512], id_base[512];
     bw_api_resolve_urls(server_url, api_base, sizeof(api_base), id_base, sizeof(id_base));
@@ -715,21 +717,22 @@ bool bw_api_update_login_cipher(const char *server_url,
     bw_memzero(body, strlen(body));
     free(body);
     if (!ok || resp.http_status < 200 || resp.http_status >= 300) {
+        bw_api_status_t st = (ok && resp.http_status == 401) ? BW_API_UNAUTHORIZED : BW_API_ERR;
         if (err_buf) snprintf(err_buf, err_cap, "update cipher HTTP %ld: %.140s",
                               resp.http_status, resp.error[0] ? resp.error : (resp.body ? resp.body : ""));
         bw_http_resp_free(&resp);
-        return false;
+        return st;
     }
     bw_http_resp_free(&resp);
-    return true;
+    return BW_API_OK;
 }
 
 /* Soft-delete (moves cipher to Bitwarden Trash instead of permanent destruction) */
-bool bw_api_soft_delete_cipher(const char *server_url,
-                               const char *access_token,
-                               const char *cipher_id,
-                               char *err_buf, size_t err_cap) {
-    if (!access_token || !cipher_id || !cipher_id[0]) return false;
+bw_api_status_t bw_api_soft_delete_cipher(const char *server_url,
+                                          const char *access_token,
+                                          const char *cipher_id,
+                                          char *err_buf, size_t err_cap) {
+    if (!access_token || !cipher_id || !cipher_id[0]) return BW_API_ERR;
     char api_base[512], id_base[512];
     bw_api_resolve_urls(server_url, api_base, sizeof(api_base), id_base, sizeof(id_base));
     char url[640];
@@ -738,11 +741,12 @@ bool bw_api_soft_delete_cipher(const char *server_url,
     bw_http_resp_t resp;
     bool ok = http_request("PUT", url, "application/json", access_token, NULL, "{}", &resp);
     if (!ok || resp.http_status < 200 || resp.http_status >= 300) {
+        bw_api_status_t st = (ok && resp.http_status == 401) ? BW_API_UNAUTHORIZED : BW_API_ERR;
         if (err_buf) snprintf(err_buf, err_cap, "trash cipher HTTP %ld: %.140s",
                               resp.http_status, resp.error[0] ? resp.error : (resp.body ? resp.body : ""));
         bw_http_resp_free(&resp);
-        return false;
+        return st;
     }
     bw_http_resp_free(&resp);
-    return true;
+    return BW_API_OK;
 }

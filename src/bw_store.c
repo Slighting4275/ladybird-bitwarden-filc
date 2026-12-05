@@ -1,4 +1,5 @@
 #include "bw_store.h"
+#include "bw_instance.h"
 #include "bw_json.h"
 
 #include <errno.h>
@@ -45,18 +46,7 @@ static bool ensure_parent_dir(const char *path) {
 }
 
 char *bw_store_default_path(void) {
-    const char *xdg = getenv("XDG_DATA_HOME");
-    const char *home = getenv("HOME");
-    bw_strbuf_t sb;
-    bw_sb_init(&sb);
-    if (xdg && xdg[0]) {
-        bw_sb_appendf(&sb, "%s/ladybird-bitwarden/vault.db", xdg);
-    } else if (home && home[0]) {
-        bw_sb_appendf(&sb, "%s/.local/share/ladybird-bitwarden/vault.db", home);
-    } else {
-        bw_sb_append(&sb, "./ladybird-bitwarden.db");
-    }
-    return sb.buf;
+    return bw_instance_state_path(NULL, "vault.db");
 }
 
 static bool init_schema(sqlite3 *db, char *err_buf, size_t err_cap) {

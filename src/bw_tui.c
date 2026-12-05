@@ -1,7 +1,8 @@
 #include "bw_tui.h"
-#include "bw_api.h"
 #include "bw_crypto.h"
 #include "bw_json.h"
+#include "bw_session.h"
+#include "bw_tab.h"
 #include "bw_vault.h"
 
 #include <ctype.h>
@@ -112,11 +113,11 @@ int bw_tui_run(bw_vault_t *vault,
         init_pair(6, COLOR_WHITE, COLOR_BLACK);  /* Footer bar */
     }
 
-    bw_browser_tab_t active_tab;
-    memset(&active_tab, 0, sizeof(active_tab));
-    if (lb && lb->mode != BW_LB_NONE) {
-        bw_lb_get_active_tab(lb, &active_tab);
-    }
+    bw_tab_tracker_t tab;
+    bw_tab_tracker_init(&tab);
+    bw_tab_prod_ctx_t tab_pctx = { .lb = lb };
+    bw_tab_source_t tab_src = bw_tab_prod_source(&tab_pctx);
+    bw_tab_tracker_refresh(&tab, &tab_src);
 
     char query[128] = {0};
     bool search_mode = false;
@@ -127,7 +128,7 @@ int bw_tui_run(bw_vault_t *vault,
     size_t row_count = 0;
     size_t selected = 0;
     size_t scroll_top = 0;
-    build_rows(vault, active_tab.url, query, &rows, &row_count);
+    build_rows(vault, tab.active_tab.url, query, &rows, &row_count);
 
     time_t last_tab_poll = time(NULL);
     bool running = true;
@@ -135,16 +136,9 @@ int bw_tui_run(bw_vault_t *vault,
     while (running) {
         time_t now = time(NULL);
         if (lb && lb->mode != BW_LB_NONE && (now - last_tab_poll) >= 2) {
-            bw_browser_tab_t next_tab;
-            if (bw_lb_get_active_tab(lb, &next_tab)) {
-                bool changed = (!active_tab.url && next_tab.url) ||
-                               (active_tab.url && next_tab.url && strcmp(active_tab.url, next_tab.url) != 0);
-                free(active_tab.id); free(active_tab.title); free(active_tab.url);
-                active_tab = next_tab;
-                if (changed && !search_mode) {
-                    status_msg[0] = '\0';
-                    refresh_rows(vault, active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
-                }
+            if (bw_tab_tracker_refresh(&tab, &tab_src) && !search_mode) {
+                status_msg[0] = '\0';
+                refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
             }
             last_tab_poll = now;
         }
@@ -169,8 +163,8 @@ int bw_tui_run(bw_vault_t *vault,
         attron(COLOR_PAIR(5));
         mvprintw(1, 1, "Tab: ");
         attroff(COLOR_PAIR(5));
-        if (active_tab.url && active_tab.url[0]) {
-            mvaddnstr(1, 6, active_tab.url, max_x - 8);
+        if (tab.active_tab.url && tab.active_tab.url[0]) {
+            mvaddnstr(1, 6, tab.active_tab.url, max_x - 8);
         } else {
             mvaddnstr(1, 6, "(no active Ladybird tab detected)", max_x - 8);
         }
@@ -286,7 +280,7 @@ int bw_tui_run(bw_vault_t *vault,
                 search_mode = false;
                 query[0] = '\0';
                 status_msg[0] = '\0';
-                refresh_rows(vault, active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
+                refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
             } else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
                 search_mode = false;
             } else if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) {
@@ -294,7 +288,7 @@ int bw_tui_run(bw_vault_t *vault,
                 if (ql > 0) {
                     query[ql - 1] = '\0';
                     status_msg[0] = '\0';
-                    refresh_rows(vault, active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
+                    refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
                 }
             } else if (ch >= 32 && ch < 127) {
                 size_t ql = strlen(query);
@@ -302,7 +296,7 @@ int bw_tui_run(bw_vault_t *vault,
                     query[ql] = (char)ch;
                     query[ql + 1] = '\0';
                     status_msg[0] = '\0';
-                    refresh_rows(vault, active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
+                    refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
                 }
             }
             continue;
@@ -329,16 +323,12 @@ int bw_tui_run(bw_vault_t *vault,
                 break;
             case 'r':
                 if (lb && lb->mode != BW_LB_NONE) {
-                    bw_browser_tab_t nt;
-                    if (bw_lb_get_active_tab(lb, &nt)) {
-                        free(active_tab.id); free(active_tab.title); free(active_tab.url);
-                        active_tab = nt;
-                        status_msg[0] = '\0';
-                        refresh_rows(vault, active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
+                    bw_tab_tracker_refresh(&tab, &tab_src);
+                    refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
+                    if (tab.active_tab.url)
                         snprintf(status_msg, sizeof(status_msg), "Refreshed active Ladybird tab.");
-                    } else {
+                    else
                         snprintf(status_msg, sizeof(status_msg), "Tab refresh failed: %s", lb->last_error);
-                    }
                 }
                 break;
             case '\n':
@@ -418,18 +408,16 @@ int bw_tui_run(bw_vault_t *vault,
                     bw_form_fields_t f;
                     if (bw_lb_detect_form_fields(lb, true, &f) &&
                         ((f.username_value && f.username_value[0]) || (f.password_value && f.password_value[0]))) {
-                        const char *title = (active_tab.title && active_tab.title[0])
-                                                ? active_tab.title
-                                                : (active_tab.url ? active_tab.url : "New Login");
+                        const char *title = (tab.active_tab.title && tab.active_tab.title[0])
+                                                ? tab.active_tab.title
+                                                : (tab.active_tab.url ? tab.active_tab.url : "New Login");
                         char err[256] = {0};
                         bw_login_draft_t draft = {
-                            .name = title, .uri = active_tab.url,
+                            .name = title, .uri = tab.active_tab.url,
                             .username = f.username_value, .password = f.password_value,
                             .totp = NULL, .notes = "Saved from Ladybird (Fil-C)", .favorite = false
                         };
-                        if (bw_api_create_login_cipher(vault->server_url, vault->access_token,
-                                                       &vault->user_key, &draft,
-                                                       err, sizeof(err))) {
+                        if (bw_session_create_login(vault, db_path, &draft, err, sizeof(err))) {
                             snprintf(status_msg, sizeof(status_msg),
                                      "Saved '%s' to Bitwarden! Press [s] to sync.", title);
                         } else {
@@ -445,7 +433,7 @@ int bw_tui_run(bw_vault_t *vault,
                 if (on_sync && vault->unlocked) {
                     if (on_sync(vault, db_path, status_msg, sizeof(status_msg))) {
                         /* keep the sync result on_sync wrote into status_msg */
-                        refresh_rows(vault, active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
+                        refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
                     }
                 } else {
                     snprintf(status_msg, sizeof(status_msg), "Vault must be unlocked to sync.");
@@ -467,9 +455,7 @@ int bw_tui_run(bw_vault_t *vault,
 
     bw_memzero(status_msg, sizeof(status_msg));
     free(rows);
-    free(active_tab.id);
-    free(active_tab.title);
-    free(active_tab.url);
+    bw_tab_tracker_free(&tab);
     endwin();
     return 0;
 }

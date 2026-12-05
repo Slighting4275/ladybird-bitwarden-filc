@@ -2,10 +2,13 @@
 #include "../src/bw_atspi.h"
 #include "../src/bw_crypto.h"
 #include "../src/bw_gui.h"
+#include "../src/bw_gui_state.h"
+#include "../src/bw_instance.h"
 #include "../src/bw_json.h"
 #include "../src/bw_keyhold.h"
 #include "../src/bw_ladybird.h"
 #include "../src/bw_session.h"
+#include "../src/bw_tab.h"
 #include "../src/bw_idna.h"
 #include "../src/bw_psl.h"
 #include "psl_vectors.h"
@@ -500,7 +503,7 @@ static void test_e2e_real_ladybird_webdriver(void) {
     bw_free_secret(pwhash);
 
     char *fetched_sync = NULL;
-    CHECK(bw_api_sync(server_url, lresp.access_token, &fetched_sync, err, sizeof(err)), "API sync");
+    CHECK(bw_api_sync(server_url, lresp.access_token, &fetched_sync, err, sizeof(err)) == BW_API_OK, "API sync");
 
     bw_vault_t vault;
     bw_vault_init(&vault);
@@ -807,7 +810,7 @@ static void test_api_crud_and_auth(void) {
         .username = "alice", .password = "S3cr3t!", .totp = "JBSWY3DPEHPK3PXP",
         .notes = "note", .favorite = true
     };
-    CHECK(bw_api_create_login_cipher(url, "mock-jwt", &key, &draft, err, sizeof(err)),
+    CHECK(bw_api_create_login_cipher(url, "mock-jwt", &key, &draft, err, sizeof(err)) == BW_API_OK,
           "API create login cipher");
 
     bw_login_uri_t uris[2] = {
@@ -829,9 +832,9 @@ static void test_api_crud_and_auth(void) {
     orig.uri_count = 2;
     orig.fields = flds;
     orig.field_count = 1;
-    CHECK(bw_api_update_login_cipher(url, "mock-jwt", &key, &orig, &draft, err, sizeof(err)),
+    CHECK(bw_api_update_login_cipher(url, "mock-jwt", &key, &orig, &draft, err, sizeof(err)) == BW_API_OK,
           "API update login cipher preserves folderId/reprompt/collectionIds/linkedId");
-    CHECK(bw_api_soft_delete_cipher(url, "mock-jwt", "c1", err, sizeof(err)),
+    CHECK(bw_api_soft_delete_cipher(url, "mock-jwt", "c1", err, sizeof(err)) == BW_API_OK,
           "API soft-delete cipher");
 
     /* 2. Token refresh */
@@ -1176,7 +1179,7 @@ static void test_item_keys(void) {
     snprintf(url, sizeof(url), "http://127.0.0.1:%d", srv.port);
     bw_login_draft_t draft = { .name = "Google (edited)", .uri = "https://accounts.google.com",
                                .username = c->username, .password = c->password };
-    CHECK(bw_api_update_login_cipher(url, "mock-jwt", &v.user_key, c, &draft, err, sizeof(err)),
+    CHECK(bw_api_update_login_cipher(url, "mock-jwt", &v.user_key, c, &draft, err, sizeof(err)) == BW_API_OK,
           "edit of an item-key cipher is sent");
     srv.stop = 1;
     pthread_join(th, NULL);
@@ -1322,6 +1325,142 @@ static void test_session_expired(void) {
     bw_vault_free(&v);
 }
 
+typedef struct {
+    const char *title;
+    bw_atspi_result_t atspi_res;
+    const char *atspi_url;
+    bool atspi_connected;
+    bool fb_ok;
+    const char *fb_url;
+    time_t now;
+    int atspi_calls;
+} mock_tab_ctx_t;
+
+static char *mock_get_title(void *c) {
+    mock_tab_ctx_t *m = (mock_tab_ctx_t *)c;
+    return m->title ? bw_strdup(m->title) : NULL;
+}
+static bw_atspi_result_t mock_poll_atspi(void *c, const char *wt, char *out, size_t cap, bool *conn) {
+    (void)wt;
+    mock_tab_ctx_t *m = (mock_tab_ctx_t *)c;
+    m->atspi_calls++;
+    *conn = m->atspi_connected;
+    if (m->atspi_connected && m->atspi_res == BW_ATSPI_URL && m->atspi_url)
+        snprintf(out, cap, "%s", m->atspi_url);
+    return m->atspi_res;
+}
+static bool mock_fallback(void *c, const char *wt, bw_browser_tab_t *out) {
+    (void)wt;
+    mock_tab_ctx_t *m = (mock_tab_ctx_t *)c;
+    if (!m->fb_ok) return false;
+    out->url = bw_strdup(m->fb_url);
+    out->title = bw_strdup(m->title ? m->title : "");
+    return true;
+}
+static time_t mock_now(void *c) { return ((mock_tab_ctx_t *)c)->now; }
+
+static void test_deepened_modules(void) {
+    /* 1. Deep bw_tab_tracker with in-memory adapter */
+    mock_tab_ctx_t mc = {
+        .title = "GitHub - Ladybird", .atspi_res = BW_ATSPI_URL,
+        .atspi_url = "https://github.com/login", .atspi_connected = true,
+        .fb_ok = false, .now = 1000
+    };
+    bw_tab_source_t src = {
+        .ctx = &mc, .get_window_title = mock_get_title, .poll_atspi = mock_poll_atspi,
+        .find_fallback_tab = mock_fallback, .has_fallback = false, .now_sec = mock_now
+    };
+    bw_tab_tracker_t tt;
+    bw_tab_tracker_init(&tt);
+    CHECK(bw_tab_tracker_refresh(&tt, &src) && tt.active_tab.url &&
+          strcmp(tt.active_tab.url, "https://github.com/login") == 0,
+          "tab_tracker: AT-SPI sets active URL");
+    /* Editing hold preserves current URL */
+    mc.atspi_res = BW_ATSPI_EDITING;
+    CHECK(!bw_tab_tracker_refresh(&tt, &src) && tt.active_tab.url &&
+          strcmp(tt.active_tab.url, "https://github.com/login") == 0,
+          "tab_tracker: EDITING keeps current URL");
+    /* AT-SPI error with DevTools disabled clears stale URL and sets 2s backoff */
+    mc.atspi_res = BW_ATSPI_ERROR;
+    CHECK(bw_tab_tracker_refresh(&tt, &src) && tt.active_tab.url == NULL && tt.atspi_retry_at == 1002,
+          "tab_tracker: AT-SPI error clears stale URL and backs off 2s");
+    int calls_before = mc.atspi_calls;
+    mc.now = 1001;
+    bw_tab_tracker_refresh(&tt, &src);
+    CHECK(mc.atspi_calls == calls_before, "tab_tracker: respects AT-SPI retry backoff");
+    /* Fallback activates when DevTools/WebDriver is enabled */
+    src.has_fallback = true;
+    mc.fb_ok = true;
+    mc.fb_url = "https://accounts.google.com";
+    CHECK(bw_tab_tracker_refresh(&tt, &src) && tt.active_tab.url &&
+          strcmp(tt.active_tab.url, "https://accounts.google.com") == 0,
+          "tab_tracker: fallback resolves URL when AT-SPI is in backoff");
+    bw_tab_tracker_free(&tt);
+
+    /* 2. Deep bw_keyhold holder + reporter over real AF_UNIX socketpair */
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) == 0, "keyhold lifecycle: socketpair");
+    bw_keyhold_holder_t holder;
+    bw_keyhold_holder_init(&holder, 5000);
+    bw_keyhold_holder_attach_child(&holder, sv[0]);
+    bw_vault_t kv;
+    bw_vault_init(&kv);
+    CHECK(!bw_keyhold_adopt(sv[1], &kv, NULL), "keyhold lifecycle: empty initial handoff stays locked");
+    bw_keyhold_reporter_t rep;
+    bw_keyhold_reporter_init(&rep, true, sv[1], &kv);
+    bw_generate_symkey(&kv.user_key);
+    kv.unlocked = true;
+    kv.settings.vault_timeout_min = 5;
+    bw_keyhold_reporter_sync(&rep, &kv);
+    bw_keyhold_holder_drain(&holder);
+    CHECK(holder.held.has_key && holder.held.timeout_min == 5 &&
+          memcmp(holder.held.key.enc_key, kv.user_key.enc_key, BW_KEY_LEN) == 0,
+          "keyhold lifecycle: holder drains unlocked key and timeout from reporter");
+    bw_keyhold_holder_on_child_exit(&holder, 5000);
+    bw_keyhold_holder_tick_expiry(&holder, false, 5200);
+    CHECK(holder.held.has_key, "keyhold lifecycle: key retained before timeout");
+    bw_keyhold_holder_tick_expiry(&holder, false, 5300);
+    CHECK(!holder.held.has_key, "keyhold lifecycle: key wiped on idle timeout expiry");
+    bw_keyhold_reporter_clear(&rep);
+    close(sv[1]);
+    bw_keyhold_holder_free(&holder);
+    bw_vault_free(&kv);
+
+    /* 3. Deep bw_instance in temp dir */
+    char idir[128];
+    snprintf(idir, sizeof(idir), "/tmp/bw_inst_test_%ld", (long)getpid());
+    bw_instance_take_over(idir);
+    CHECK(bw_instance_live_owner(idir, 0) == 0, "instance: own pid is not reported as other owner");
+    bw_instance_mark_detached(idir, 0x123456);
+    CHECK(bw_instance_read_detached(idir) == 0x123456, "instance: detach marker round-trips");
+    bw_instance_clear_detached(idir);
+    CHECK(bw_instance_read_detached(idir) == 0, "instance: detach marker clears");
+    bw_instance_release(idir);
+    rmdir(idir);
+
+    /* 4. Headless bw_gui_state: UTF-8 editing, truncation guard, timers */
+    char tbuf[32] = "ab";
+    size_t cur = 2;
+    bool sel_all = false;
+    bw_gui_text_insert_char(tbuf, sizeof(tbuf), &cur, &sel_all, 'c');
+    CHECK(strcmp(tbuf, "abc") == 0 && cur == 3, "gui_state: insert char");
+    bw_gui_text_backspace(tbuf, sizeof(tbuf), &cur, &sel_all);
+    CHECK(strcmp(tbuf, "ab") == 0 && cur == 2, "gui_state: backspace");
+    sel_all = true;
+    bw_gui_text_paste(tbuf, sizeof(tbuf), &cur, &sel_all, "hello\nworld");
+    CHECK(strcmp(tbuf, "helloworld") == 0 && !sel_all, "gui_state: select-all paste strips control chars");
+    const char *orig_long = "https://example.com/very-long-original-url";
+    const char *trunc_ed  = "https://example.com/very-long-o";
+    CHECK(bw_gui_resolve_truncated(orig_long, trunc_ed, 32, true) == orig_long,
+          "gui_state: unmodified truncated field preserves original");
+    CHECK(bw_gui_resolve_truncated(orig_long, "https://changed.test", 32, true) != orig_long,
+          "gui_state: edited truncated field uses new value");
+    time_t clip_exp = 200;
+    unsigned tf = bw_gui_timers_tick(200, 100, true, 1, &clip_exp);
+    CHECK((tf & BW_TIMER_CLEAR_CLIP) && (tf & BW_TIMER_AUTO_LOCK) && clip_exp == 0,
+          "gui_state: timers tick reports clipboard clear and auto-lock");
+}
+
 int main(void) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     test_json();
@@ -1336,6 +1475,7 @@ int main(void) {
     test_session_expired();
     test_item_keys();
     test_key_handoff();
+    test_deepened_modules();
     test_api_crud_and_auth();
     test_e2e_real_ladybird_webdriver();
     test_e2e_real_ladybird_devtools();

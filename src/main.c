@@ -2,6 +2,7 @@
 #include "bw_session.h"
 #include "bw_crypto.h"
 #include "bw_gui.h"
+#include "bw_instance.h"
 #include "bw_json.h"
 #include "bw_keyhold.h"
 #include "bw_ladybird.h"
@@ -50,163 +51,6 @@ static bool mkdir_p(const char *dir) {
     return ok;
 }
 
-static void stop_child_bounded(pid_t pid) {
-    if (pid <= 0) return;
-    kill(pid, SIGTERM);
-    for (int i = 0; i < 15; i++) {
-        if (waitpid(pid, NULL, WNOHANG) != 0) return;
-        usleep(50000);
-    }
-    if (waitpid(pid, NULL, WNOHANG) == 0) {
-        kill(pid, SIGKILL);
-        waitpid(pid, NULL, 0);
-    }
-}
-
-static char *state_file_path(const char *name) {
-    const char *xdg = getenv("XDG_DATA_HOME");
-    const char *home = getenv("HOME");
-    bw_strbuf_t sb;
-    bw_sb_init(&sb);
-    if (xdg && xdg[0]) bw_sb_appendf(&sb, "%s/ladybird-bitwarden/%s", xdg, name);
-    else if (home && home[0]) bw_sb_appendf(&sb, "%s/.local/share/ladybird-bitwarden/%s", home, name);
-    else bw_sb_appendf(&sb, "./ladybird-bw.%s", name);
-    return sb.buf;
-}
-
-static char *pidfile_path(void) { return state_file_path("extension.pid"); }
-
-/* Window id of the Ladybird window the user last detached the extension from.
-   The watcher will not re-attach to that window until it closes. */
-static char *detach_marker_path(void) { return state_file_path("extension.detached"); }
-
-static bool write_number_file(const char *path, long value) {
-    char *copy = bw_strdup(path);
-    if (!copy) return false;
-    char *slash = strrchr(copy, '/');
-    if (slash) {
-        *slash = '\0';
-        if (mkdir(copy, 0700) != 0 && errno == ENOENT) {
-            mkdir_p(copy);
-            chmod(copy, 0700);
-        }
-    }
-    free(copy);
-    char tmp[1024];
-    snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", path, (long)getpid());
-    FILE *f = fopen(tmp, "w");
-    if (!f) return false;
-    fprintf(f, "%ld\n", value);
-    bool ok = (fclose(f) == 0);
-    if (ok) ok = (rename(tmp, path) == 0); /* atomic replace: readers never see a half-written file */
-    if (!ok) remove(tmp);
-    return ok;
-}
-
-static long read_number_file(const char *path) {
-    FILE *f = fopen(path, "r");
-    if (!f) return 0;
-    long v = 0;
-    if (fscanf(f, "%ld", &v) != 1) v = 0;
-    fclose(f);
-    return v;
-}
-
-static bool pid_alive(pid_t pid) {
-    return pid > 1 && (kill(pid, 0) == 0 || errno == EPERM);
-}
-
-/* pid of a live extension instance other than `except`, or 0. */
-static pid_t live_pidfile_owner(pid_t except) {
-    char *pf = pidfile_path();
-    if (!pf) return 0;
-    pid_t pid = (pid_t)read_number_file(pf);
-    free(pf);
-    if (pid == except || pid == getpid() || !pid_alive(pid)) return 0;
-    return pid;
-}
-
-static void wait_for_exit(pid_t pid, int max_ms) {
-    for (int waited = 0; waited < max_ms && pid_alive(pid); waited += 20) usleep(20000);
-}
-
-/* Signal the running instance (used by `stop`): SIGUSR1 means user detach. */
-static void stop_existing_daemon(int sig) {
-    pid_t pid = live_pidfile_owner(0);
-    if (pid > 0) {
-        kill(pid, sig);
-        wait_for_exit(pid, 1500);
-    }
-}
-
-/* Become the one running instance. The pidfile names us before the old instance
-   is signalled, so the watcher never sees a gap in which to spawn a rival. */
-static void take_over_pidfile(void) {
-    char *pf = pidfile_path();
-    if (!pf) return;
-    pid_t old = (pid_t)read_number_file(pf);
-    write_number_file(pf, (long)getpid());
-    free(pf);
-    if (old != getpid() && pid_alive(old)) {
-        kill(old, SIGTERM);
-        wait_for_exit(old, 1500);
-    }
-}
-
-/* Remove the pidfile only if it still names us: a newer instance may own it now. */
-static void remove_pidfile(void) {
-    char *pf = pidfile_path();
-    if (!pf) return;
-    if ((pid_t)read_number_file(pf) == getpid()) remove(pf);
-    free(pf);
-}
-
-static void record_user_detach(uint32_t lb_xid) {
-    char *mp = detach_marker_path();
-    if (!mp) return;
-    if (lb_xid) write_number_file(mp, (long)lb_xid);
-    free(mp);
-}
-
-static uint32_t read_user_detach(void) {
-    char *mp = detach_marker_path();
-    if (!mp) return 0;
-    uint32_t xid = (uint32_t)read_number_file(mp);
-    free(mp);
-    return xid;
-}
-
-static void clear_user_detach(void) {
-    char *mp = detach_marker_path();
-    if (!mp) return;
-    remove(mp);
-    free(mp);
-}
-
-/* Reads every lock/unlock report the extension instance has sent; keeps the latest. */
-static void drain_key_sock(int *fd, bw_keyhold_rec_t *held) {
-    if (*fd < 0) return;
-    for (;;) {
-        bw_keyhold_rec_t rec;
-        int r = bw_keyhold_recv(*fd, &rec, 0);
-        if (r == 1) {
-            bw_keyhold_clear(held);
-            *held = rec;
-            bw_keyhold_clear(&rec);
-            continue;
-        }
-        if (r < 0) { close(*fd); *fd = -1; }
-        break;
-    }
-}
-
-/* The instance is gone: take its last report, and start the idle clock for the timeout. */
-static void end_child_link(int *fd, bw_keyhold_rec_t *held, time_t *idle_since) {
-    drain_key_sock(fd, held);
-    if (*fd >= 0) { close(*fd); *fd = -1; }
-    *idle_since = time(NULL);
-}
-
 static int cmd_watch(const char *self_exe, const char *db_path) {
     signal(SIGTERM, on_watch_sig);
     signal(SIGINT, on_watch_sig);
@@ -225,15 +69,11 @@ static int cmd_watch(const char *self_exe, const char *db_path) {
     uint32_t detached_xid = 0;
     bw_x11_conn_t *x11 = NULL;
 
-    /* The vault key, held in memory between Ladybird sessions (see bw_keyhold.h). */
-    bw_keyhold_harden_process();
-    bw_keyhold_rec_t held;
-    memset(&held, 0, sizeof(held));
-    int key_sock = -1;
-    time_t idle_since = time(NULL);
+    bw_keyhold_holder_t kh;
+    bw_keyhold_holder_init(&kh, time(NULL));
 
     while (!g_watch_stop) {
-        drain_key_sock(&key_sock, &held);
+        bw_keyhold_holder_drain(&kh);
         if (child > 0) {
             int st = 0;
             pid_t r = waitpid(child, &st, WNOHANG);
@@ -243,14 +83,11 @@ static int cmd_watch(const char *self_exe, const char *db_path) {
                 }
                 child = -1;
                 attached_xid = 0;
-                end_child_link(&key_sock, &held, &idle_since);
+                bw_keyhold_holder_on_child_exit(&kh, time(NULL));
             }
         }
         /* Vault timeout while no Ladybird is open: forget the key. */
-        if (held.has_key && child <= 0 && held.timeout_min > 0 &&
-            time(NULL) - idle_since >= (time_t)held.timeout_min * 60) {
-            bw_keyhold_clear(&held);
-        }
+        bw_keyhold_holder_tick_expiry(&kh, child > 0, time(NULL));
 
         if (getenv("DISPLAY")) {
             if (!x11) x11 = bw_x11_connect(NULL, 0);
@@ -265,17 +102,17 @@ static int cmd_watch(const char *self_exe, const char *db_path) {
                 }
 
                 if (!found) {
-                    if (detached_xid) clear_user_detach();
+                    if (detached_xid) bw_instance_clear_detached(NULL);
                     detached_xid = 0;
                 } else {
                     /* A detach made by any instance (ours or one started by hand) holds for that window. */
-                    uint32_t marked = read_user_detach();
+                    uint32_t marked = bw_instance_read_detached(NULL);
                     if (marked && marked == lb_xid) detached_xid = lb_xid;
-                    else if (marked) clear_user_detach(); /* stale: that window is gone */
+                    else if (marked) bw_instance_clear_detached(NULL); /* stale: that window is gone */
                 }
 
                 /* Another live instance (e.g. started by hand) owns the extension: leave it alone. */
-                bool other_owner = live_pidfile_owner(child > 0 ? child : 0) > 0;
+                bool other_owner = bw_instance_live_owner(NULL, child > 0 ? child : 0) > 0;
 
                 if (found && child <= 0 && lb_xid != detached_xid && !other_owner) {
                     int sv[2] = { -1, -1 };
@@ -300,31 +137,28 @@ static int cmd_watch(const char *self_exe, const char *db_path) {
                     if (p > 0) {
                         child = p;
                         attached_xid = lb_xid;
-                        key_sock = sv[0];
-                        /* Always answer, so the instance never waits: the key or "none". */
-                        if (key_sock >= 0) bw_keyhold_send(key_sock, &held);
+                        bw_keyhold_holder_attach_child(&kh, sv[0]);
                     } else if (sv[0] >= 0) {
                         close(sv[0]);
                     }
                 } else if (!found && child > 0) {
-                    stop_child_bounded(child);
+                    bw_instance_stop_child(child);
                     child = -1;
                     attached_xid = 0;
-                    end_child_link(&key_sock, &held, &idle_since);
+                    bw_keyhold_holder_on_child_exit(&kh, time(NULL));
                 } else if (found && child > 0 && attached_xid != 0 && lb_xid != attached_xid) {
-                    stop_child_bounded(child);
+                    bw_instance_stop_child(child);
                     child = -1;
                     attached_xid = 0;
-                    end_child_link(&key_sock, &held, &idle_since);
+                    bw_keyhold_holder_on_child_exit(&kh, time(NULL));
                 }
             }
         }
         usleep(500000);
     }
 
-    stop_child_bounded(child);
-    if (key_sock >= 0) close(key_sock);
-    bw_keyhold_clear(&held);
+    bw_instance_stop_child(child);
+    bw_keyhold_holder_free(&kh);
     bw_x11_disconnect(x11);
     return 0;
 }
@@ -465,7 +299,7 @@ static bool daemonize_if_requested(bool foreground) {
         }
         signal(SIGHUP, SIG_IGN);
     }
-    take_over_pidfile();
+    bw_instance_take_over(NULL);
     return true;
 }
 
@@ -474,8 +308,8 @@ static int run_gui_instance(bw_vault_t *vault, bw_lb_conn_t *lb, bw_gui_opts_t *
     uint32_t lb_xid = 0;
     gopts->out_lb_xid = &lb_xid;
     int rc = bw_gui_run(vault, lb, gopts);
-    if (rc == BW_EXIT_USER_DETACH) record_user_detach(lb_xid);
-    remove_pidfile();
+    if (rc == BW_EXIT_USER_DETACH) bw_instance_mark_detached(NULL, lb_xid);
+    bw_instance_release(NULL);
     return rc;
 }
 
@@ -563,123 +397,80 @@ static int cmd_login(int argc, char **argv, const char *db_path) {
         if (!read_line_prompt("Master Password: ", true, pw_buf, sizeof(pw_buf))) return 1;
     }
 
-    bw_kdf_params_t kdf;
-    char err[256] = {0};
-    fprintf(stderr, "Fetching KDF settings from %s...\n", server);
-    if (!bw_api_prelogin(server, email_arg, &kdf, err, sizeof(err))) {
-        bw_memzero(pw_buf, sizeof(pw_buf));
-        fprintf(stderr, "Error: %s\n", err);
-        return 1;
-    }
-
-    uint8_t master_key[BW_KEY_LEN];
-    if (!bw_derive_master_key(pw_buf, email_arg, &kdf, master_key)) {
-        bw_memzero(pw_buf, sizeof(pw_buf));
-        fprintf(stderr, "Error: key derivation failed.\n");
-        return 1;
-    }
-    char *pw_hash = bw_derive_master_password_hash(master_key, pw_buf);
-    bw_memzero(master_key, sizeof(master_key));
-    if (!pw_hash) {
-        bw_memzero(pw_buf, sizeof(pw_buf));
-        fprintf(stderr, "Error: master password hash failed.\n");
-        return 1;
-    }
-
-    char *device_id = bw_generate_uuid_v4();
-    bw_login_resp_t lresp;
-    bool logged_in = bw_api_login_password(server, email_arg, pw_hash, device_id,
-                                           tfa_provider, tfa_token, NULL, &lresp);
-
-    char tfa_buf[64] = {0};
-    if (!logged_in && lresp.two_factor_required) {
-        int provs[8];
-        size_t nprov = bw_2fa_parse_providers(lresp.two_factor_providers, provs, 8);
-        if (nprov == 0) {
-            snprintf(lresp.error, sizeof(lresp.error),
-                     "this account only offers Duo/WebAuthn two-step login, which needs a web browser; "
-                     "enable an authenticator app or email code in Bitwarden");
-        } else {
-            int prov = provs[0];
-            if (tfa_provider >= 0) {
-                for (size_t i = 0; i < nprov; i++) if (provs[i] == tfa_provider) prov = tfa_provider;
-            } else if (nprov > 1) {
-                fprintf(stderr, "Two-step login required. Choose a method:\n");
-                for (size_t i = 0; i < nprov; i++)
-                    fprintf(stderr, "  %zu) %s\n", i + 1, bw_2fa_provider_name(provs[i]));
-                char choice[16] = {0};
-                if (read_line_prompt("Method [1]: ", false, choice, sizeof(choice))) {
-                    int ci = atoi(choice);
-                    if (ci >= 1 && (size_t)ci <= nprov) prov = provs[ci - 1];
-                }
-            }
-            if (prov == 1) {
-                char eerr[256] = {0};
-                if (bw_api_send_email_2fa(server, email_arg, pw_hash, eerr, sizeof(eerr)))
-                    fprintf(stderr, "Sent a login code to %s.\n", email_arg);
-                else
-                    fprintf(stderr, "Could not send the email code: %s\n", eerr);
-            }
-            for (int attempt = 0; attempt < 3 && !logged_in; attempt++) {
-                bw_login_resp_free(&lresp);
-                char prompt[96];
-                snprintf(prompt, sizeof(prompt), "%s code: ", bw_2fa_provider_name(prov));
-                if (!read_line_prompt(prompt, false, tfa_buf, sizeof(tfa_buf))) break;
-                logged_in = bw_api_login_password(server, email_arg, pw_hash, device_id,
-                                                  prov, tfa_buf, NULL, &lresp);
-                bw_memzero(tfa_buf, sizeof(tfa_buf));
-                if (!logged_in && lresp.two_factor_required && attempt < 2)
-                    fprintf(stderr, "That code was not accepted. Try again.\n");
-                else if (!logged_in)
-                    break;
-            }
-            if (!logged_in && !lresp.error[0])
-                snprintf(lresp.error, sizeof(lresp.error), "no two-step code entered");
-        }
-    } else if (!logged_in && lresp.new_device_otp_required) {
-        fprintf(stderr, "New device verification required. Check your email.\n");
-        bw_login_resp_free(&lresp);
-        if (read_line_prompt("Email OTP Code: ", false, tfa_buf, sizeof(tfa_buf))) {
-            logged_in = bw_api_login_password(server, email_arg, pw_hash, device_id,
-                                              -1, NULL, tfa_buf, &lresp);
-        }
-    }
-    bw_free_secret(pw_hash);
-    bw_memzero(tfa_buf, sizeof(tfa_buf));
-
-    if (!logged_in) {
-        bw_memzero(pw_buf, sizeof(pw_buf));
-        fprintf(stderr, "Login failed: %s\n", lresp.error);
-        bw_login_resp_free(&lresp);
-        free(device_id);
-        return 1;
-    }
-
+    fprintf(stderr, "Authenticating with %s...\n", server);
     bw_vault_t vault;
     bw_vault_init(&vault);
-    if (!bw_vault_unlock_with_password(&vault, pw_buf, email_arg, &kdf,
-                                       lresp.protected_sym_key,
-                                       lresp.protected_private_key,
-                                       NULL, err, sizeof(err))) {
-        bw_memzero(pw_buf, sizeof(pw_buf));
-        fprintf(stderr, "Vault key unlock failed: %s\n", err);
-        bw_login_resp_free(&lresp);
-        free(device_id);
-        return 1;
+    bw_session_login_req_t req = {
+        .server_url = server,
+        .email = email_arg,
+        .password = pw_buf,
+        .two_factor_provider = tfa_provider,
+        .two_factor_token = tfa_token
+    };
+    bw_session_login_result_t lres = bw_session_login(&vault, db_path, &req);
+
+    char tfa_buf[64] = {0};
+    if (lres.status == BW_LOGIN_NEED_2FA) {
+        int prov = lres.two_factor_providers[0];
+        if (tfa_provider >= 0) {
+            for (size_t i = 0; i < lres.two_factor_provider_count; i++) {
+                if (lres.two_factor_providers[i] == tfa_provider) prov = tfa_provider;
+            }
+        } else if (lres.two_factor_provider_count > 1) {
+            fprintf(stderr, "Two-step login required. Choose a method:\n");
+            for (size_t i = 0; i < lres.two_factor_provider_count; i++)
+                fprintf(stderr, "  %zu) %s\n", i + 1, bw_2fa_provider_name(lres.two_factor_providers[i]));
+            char choice[16] = {0};
+            if (read_line_prompt("Method [1]: ", false, choice, sizeof(choice))) {
+                int ci = atoi(choice);
+                if (ci >= 1 && (size_t)ci <= lres.two_factor_provider_count)
+                    prov = lres.two_factor_providers[ci - 1];
+            }
+        }
+        if (prov == 1) {
+            char eerr[256] = {0};
+            if (bw_session_send_email_2fa(server, email_arg, pw_buf, eerr, sizeof(eerr)))
+                fprintf(stderr, "Sent a login code to %s.\n", email_arg);
+            else
+                fprintf(stderr, "Could not send the email code: %s\n", eerr);
+        }
+        req.device_id = lres.device_id;
+        for (int attempt = 0; attempt < 3 && lres.status != BW_LOGIN_OK; attempt++) {
+            char prompt[96];
+            snprintf(prompt, sizeof(prompt), "%s code: ", bw_2fa_provider_name(prov));
+            if (!read_line_prompt(prompt, false, tfa_buf, sizeof(tfa_buf))) break;
+            req.two_factor_provider = prov;
+            req.two_factor_token = tfa_buf;
+            lres = bw_session_login(&vault, db_path, &req);
+            bw_memzero(tfa_buf, sizeof(tfa_buf));
+            if (lres.status == BW_LOGIN_NEED_2FA && attempt < 2)
+                fprintf(stderr, "That code was not accepted. Try again.\n");
+            else if (lres.status != BW_LOGIN_OK)
+                break;
+        }
+        if (lres.status != BW_LOGIN_OK && !lres.message[0])
+            snprintf(lres.message, sizeof(lres.message), "no two-step code entered");
+    } else if (lres.status == BW_LOGIN_NEED_NEW_DEVICE_OTP) {
+        fprintf(stderr, "New device verification required. Check your email.\n");
+        if (read_line_prompt("Email OTP Code: ", false, tfa_buf, sizeof(tfa_buf))) {
+            req.device_id = lres.device_id;
+            req.two_factor_provider = -1;
+            req.two_factor_token = NULL;
+            req.new_device_otp = tfa_buf;
+            lres = bw_session_login(&vault, db_path, &req);
+        }
     }
+    bw_memzero(tfa_buf, sizeof(tfa_buf));
     bw_memzero(pw_buf, sizeof(pw_buf));
 
-    vault.server_url = bw_strdup(server);
-    vault.email = bw_strdup(email_arg);
-    vault.device_id = device_id;
-    vault.access_token = lresp.access_token; lresp.access_token = NULL;
-    vault.refresh_token = lresp.refresh_token; lresp.refresh_token = NULL;
-    vault.protected_sym_key = lresp.protected_sym_key; lresp.protected_sym_key = NULL;
-    vault.protected_private_key = lresp.protected_private_key; lresp.protected_private_key = NULL;
-    vault.kdf = kdf;
-    bw_login_resp_free(&lresp);
+    if (lres.status != BW_LOGIN_OK) {
+        fprintf(stderr, "Login failed: %s\n", lres.message);
+        bw_vault_free(&vault);
+        return 1;
+    }
 
     char status[256] = {0};
+    char err[256] = {0};
     if (!bw_session_sync(&vault, db_path, status, sizeof(status))) {
         fprintf(stderr, "Warning: %s\n", status);
         if (!bw_session_persist(&vault, NULL, db_path, err, sizeof(err)))
@@ -735,7 +526,7 @@ int main(int argc, char **argv) {
     char err[256] = {0};
 
     if (strcmp(cmd, "stop") == 0) {
-        stop_existing_daemon(SIGUSR1);
+        bw_instance_stop_existing(NULL, SIGUSR1);
         printf("Stopped Bitwarden Ladybird extension.\n");
     } else if (strcmp(cmd, "watch") == 0) {
         rc = cmd_watch(argv[0], db_path);
@@ -772,17 +563,7 @@ int main(int argc, char **argv) {
         bw_vault_init(&vault);
         if (gopts.key_link) {
             /* Unlocked earlier in this desktop session: the watch daemon hands the key over. */
-            fcntl(gopts.key_fd, F_SETFD, FD_CLOEXEC);
-            bw_keyhold_rec_t rec;
-            if (bw_keyhold_recv(gopts.key_fd, &rec, 2000) == 1 && rec.has_key) {
-                char kerr[128] = {0};
-                if (!bw_session_unlock_with_key(&vault, db_path, &rec.key, kerr, sizeof(kerr))) {
-                    bw_vault_lock(&vault);
-                    rec.has_key = false;
-                    bw_keyhold_send(gopts.key_fd, &rec); /* stale key: tell the daemon to drop it */
-                }
-            }
-            bw_keyhold_clear(&rec);
+            bw_keyhold_adopt(gopts.key_fd, &vault, db_path);
         }
         bw_lb_conn_t lb;
         bw_lb_init(&lb);
@@ -951,7 +732,7 @@ int main(int argc, char **argv) {
                 gopts.webdriver_port = port;
                 rc = run_gui_instance(&vault, &lb, &gopts);
             }
-            remove_pidfile();
+            bw_instance_release(NULL);
         }
         bw_lb_close(&lb);
         bw_vault_free(&vault);

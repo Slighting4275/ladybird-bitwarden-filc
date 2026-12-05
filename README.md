@@ -1,0 +1,90 @@
+# Bitwarden Extension for Ladybird Browser (100% Fil-C / `filcc` C23)
+
+A memory-safe Bitwarden browser extension companion for the [Ladybird](https://ladybird.org) browser, written **100% in C23** and compiled exclusively with **Fil-C (`filcc -std=c23`)** — zero JavaScript, zero HTML, zero CSS, zero C++, zero Python, zero shell scripts, and zero build-system scripting languages. Includes a **native graphical desktop GUI** built directly on the X11 wire protocol in pure C (zero external X11/GTK/Qt library dependencies).
+
+## Architectural Note on Ladybird 0.1.0
+
+Ladybird 0.1.0 does not yet expose a built-in WebExtensions / native plugin API (and WebExtensions require JavaScript/HTML/CSS anyway). To attach directly to Ladybird in **100% pure Fil-C C23**:
+
+1. **Native X11 Browser-Window Embedding (Toolbar Shield + Anchored Dropdown Popup):**
+   - Automatically finds your live Ladybird X11 browser window (`WM_CLASS == "ladybird"`).
+   - Embeds a **Bitwarden Shield toolbar button** directly inside Ladybird's top-right toolbar as a native X11 child window (`CreateWindow(parent = ladybird_xid)`), moving, resizing, minimizing, and closing with Ladybird automatically, with a live green match-count badge.
+   - Left-clicking the Shield toggles the **Bitwarden Extension Dropdown Popup** anchored directly below the Shield inside Ladybird (`Esc` or `X` hides it; right-clicking the Shield detaches/exits).
+   - Reads Ladybird's live tab title (`_NET_WM_NAME`) and supports pure-C23 X11 **`XTEST` auto-type autofill** directly into focused Ladybird login fields even on an already-running Ladybird window.
+2. **W3C WebDriver (`ladybird-driver`) — Full DOM Autofill & Save (Zero JavaScript):**
+   - When launched with `./ladybird-bw launch`, detects `<input>` username/password/TOTP fields via W3C WebDriver `tag name` queries and autofills directly without injecting JavaScript.
+3. **Firefox DevTools Protocol (`ladybird --devtools=6000`) — Exact Tab URL Matching:**
+   - Automatically connects to `127.0.0.1:6000` if DevTools is enabled in Ladybird to match exact tab URLs via `listTabs`.
+
+## Bitwarden Protocol & Cryptography
+
+All cryptographic operations run under Fil-C's memory-safe InvisiCaps + concurrent GC runtime using Fil-C's OpenSSL 4 (`libcrypto`), `libcurl`, `libsqlite3`, and `libncurses`:
+
+- **Servers:** Official Bitwarden Cloud (`https://vault.bitwarden.com`, `https://vault.bitwarden.eu`) and self-hosted Bitwarden / Vaultwarden instances.
+- **Key Derivation:** PBKDF2-HMAC-SHA256 (KDF type `0`) and **Argon2id** (KDF type `1`, SHA-256 normalized email salt).
+- **Key Stretching & Unwrapping:** Bitwarden HKDF-Expand-SHA256 (`"enc"` / `"mac"`), AES-256-CBC + constant-time HMAC-SHA256 (`EncString` types `0` and `2`), and RSA-2048-OAEP (`EncString` types `3`/`4`/`5`/`6`) for organization keys.
+- **Vault Features:** Login/URI matching (Base Domain, Host, Starts With, Exact, Regex, Never), encrypted local SQLite cache (`0600`), 2FA login & refresh token support, RFC 6238 TOTP generator (`SHA1`/`SHA256`/`SHA512`) with live countdown, CSPRNG password generator, and `OPENSSL_cleanse` memory zeroing on lock/exit.
+
+## Build (Pure `filcc` C23, No Build Scripts)
+
+```sh
+filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
+  src/bw_json.c src/bw_crypto.c src/bw_api.c src/bw_store.c \
+  src/bw_vault.c src/bw_ladybird.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c src/bw_tui.c src/main.c \
+  -o ladybird-bw -lcurl -lcrypto -lssl -lsqlite3 -lncurses -lm -lpthread
+
+filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
+  src/ladybird_launcher.c -o ladybird-launcher
+```
+
+## Auto-Start With Ladybird & Auto-Stop On Exit
+
+```sh
+./ladybird-bw install     # Enables systemd --user watcher + pure-C23 Ladybird launcher
+./ladybird-bw uninstall   # Removes auto-start service and restores default launcher
+```
+
+## Test Suite (Pure `filcc` C23 Unit + Live Ladybird + Live X11 GUI)
+
+```sh
+filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
+  src/bw_json.c src/bw_crypto.c src/bw_api.c src/bw_store.c \
+  src/bw_vault.c src/bw_ladybird.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c tests/test_all.c \
+  -o test_all -lcurl -lcrypto -lssl -lsqlite3 -lm -lpthread && ./test_all
+```
+
+## Usage
+
+```sh
+# Open the native Bitwarden GUI (graphical Login / Unlock / Vault / Launch Ladybird / Autofill)
+./ladybird-bw
+
+# Or launch Ladybird + Bitwarden GUI together (full WebDriver autofill)
+./ladybird-bw launch --url https://github.com/login
+
+# Or attach the Bitwarden GUI to a running Ladybird started with `ladybird --devtools=6000`
+./ladybird-bw attach --devtools-port 6000
+
+# Optional CLI / terminal commands
+./ladybird-bw login --server https://vault.bitwarden.com --email you@example.com
+./ladybird-bw sync
+./ladybird-bw list [query]
+./ladybird-bw match https://github.com/login
+./ladybird-bw totp github
+./ladybird-bw generate 24
+./ladybird-bw autofill --webdriver-port 9515
+./ladybird-bw logout
+```
+
+### TUI Shortcuts
+
+- `Enter` / `a`: Autofill selected login (+ TOTP) into active Ladybird tab
+- `u` / `p` / `t`: Copy username / password / live TOTP code to clipboard
+- `v`: Toggle password visibility
+- `/`: Search vault (`Esc` clears)
+- `g`: Generate and copy 24-character password
+- `n`: Capture current page form fields and save new login to Bitwarden
+- `s`: Sync vault from Bitwarden server
+- `r`: Refresh active Ladybird tab and re-match
+- `l`: Lock vault and wipe keys from memory
+- `q`: Quit

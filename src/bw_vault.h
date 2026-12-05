@@ -1,0 +1,39 @@
+#ifndef BW_VAULT_H
+#define BW_VAULT_H
+
+#include "bw_types.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+
+void bw_vault_init(bw_vault_t *v);
+void bw_vault_lock(bw_vault_t *v);
+void bw_vault_free(bw_vault_t *v);
+
+bool bw_vault_unlock_with_password(bw_vault_t *v,
+                                   const char *password,
+                                   const char *email,
+                                   const bw_kdf_params_t *kdf,
+                                   const char *protected_sym_key,
+                                   const char *protected_private_key,
+                                   const char *sync_json,
+                                   char *err_buf, size_t err_cap);
+
+bool bw_vault_load_sync_json(bw_vault_t *v,
+                             const char *sync_json,
+                             char *err_buf, size_t err_cap);
+
+int bw_uri_match_score(const char *page_url, const char *cipher_uri, int match_type);
+
+size_t bw_vault_match_url(const bw_vault_t *v,
+                          const char *page_url,
+                          bw_match_t **out_matches);
+
+size_t bw_vault_search(const bw_vault_t *v,
+                       const char *query,
+                       size_t **out_indices);
+
+const char *bw_vault_folder_name(const bw_vault_t *v, const char *folder_id);
+const bw_symkey_t *bw_vault_cipher_key(const bw_vault_t *v, const char *org_id);
+
+#endif

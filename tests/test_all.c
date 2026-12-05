@@ -1,0 +1,795 @@
+#include "../src/bw_api.h"
+#include "../src/bw_crypto.h"
+#include "../src/bw_gui.h"
+#include "../src/bw_json.h"
+#include "../src/bw_ladybird.h"
+#include "../src/bw_store.h"
+#include "../src/bw_ttf.h"
+#include "../src/bw_vault.h"
+#include "../src/bw_x11.h"
+
+#include <arpa/inet.h>
+#include <curl/curl.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <openssl/evp.h>
+#include <openssl/rsa.h>
+#include <openssl/x509.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define CHECK(cond, msg) do { \
+    if (cond) { \
+        g_pass++; \
+    } else { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); \
+        g_fail++; \
+    } \
+} while (0)
+
+static void test_json(void) {
+    const char *sample =
+        "{\"str\":\"hello\\n\\\"world\\\"\\u0041\\uD83D\\uDE00\","
+        "\"num\":42.5,\"flag\":true,\"nil\":null,\"arr\":[1,2,{\"nested\":\"ok\"}]}";
+    bw_json_val_t *v = bw_json_parse_cstr(sample);
+    CHECK(v != NULL, "json parses valid object");
+    if (!v) return;
+    const char *s = bw_json_as_str(bw_json_obj_get(v, "str"));
+    CHECK(s && strstr(s, "hello\n\"world\"A") != NULL, "json string escapes and \\u0041");
+    CHECK(bw_json_as_double(bw_json_obj_get(v, "num"), 0.0) == 42.5, "json number");
+    CHECK(bw_json_as_bool(bw_json_obj_get(v, "flag"), false) == true, "json bool");
+    CHECK(bw_json_obj_get(v, "nil")->type == BW_JSON_NULL, "json null");
+    const bw_json_val_t *arr = bw_json_obj_get(v, "arr");
+    CHECK(bw_json_arr_len(arr) == 3, "json array len");
+    const bw_json_val_t *obj2 = bw_json_arr_get(arr, 2);
+    CHECK(strcmp(bw_json_as_str(bw_json_obj_get(obj2, "nested")), "ok") == 0, "json nested object");
+    bw_json_free(v);
+
+    bw_json_val_t *bad = bw_json_parse_cstr("{\"unterminated\": [1, 2");
+    CHECK(bad == NULL, "json rejects truncated input");
+
+    bw_strbuf_t sb;
+    bw_sb_init(&sb);
+    bw_sb_append_json_str(&sb, "a\"b\\c\nd");
+    CHECK(strcmp(sb.buf, "\"a\\\"b\\\\c\\nd\"") == 0, "json string serializer");
+    bw_sb_free(&sb);
+}
+
+static void test_base64_base32(void) {
+    const char *raw = "Ladybird+Fil-C=Bitwarden!";
+    char *b64 = bw_b64_encode((const uint8_t *)raw, strlen(raw));
+    CHECK(b64 != NULL, "b64 encode");
+    size_t dlen = 0;
+    uint8_t *dec = bw_b64_decode(b64, &dlen);
+    CHECK(dec && dlen == strlen(raw) && memcmp(dec, raw, dlen) == 0, "b64 round-trip");
+    free(b64);
+    free(dec);
+
+    /* RFC 4648 Base32: "12345678901234567890" */
+    size_t b32_len = 0;
+    uint8_t *b32 = bw_b32_decode("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", &b32_len);
+    CHECK(b32 && b32_len == 20 && memcmp(b32, "12345678901234567890", 20) == 0, "b32 RFC 4648 decode");
+    free(b32);
+}
+
+static void test_bitwarden_crypto(void) {
+    bw_kdf_params_t pbkdf2 = { .kdf = BW_KDF_PBKDF2_SHA256, .iterations = 5000 };
+    uint8_t mk1[BW_KEY_LEN], mk2[BW_KEY_LEN];
+    CHECK(bw_derive_master_key("correct horse battery staple", "Alice@Example.com", &pbkdf2, mk1),
+          "PBKDF2 master key derivation");
+    CHECK(bw_derive_master_key("correct horse battery staple", "  alice@example.com ", &pbkdf2, mk2),
+          "PBKDF2 email normalization");
+    CHECK(memcmp(mk1, mk2, BW_KEY_LEN) == 0, "PBKDF2 email case/whitespace normalization matches");
+
+    char *pwhash = bw_derive_master_password_hash(mk1, "correct horse battery staple");
+    CHECK(pwhash && strlen(pwhash) == 44, "master password hash base64 length");
+    bw_free_secret(pwhash);
+
+    /* Argon2id KDF (Bitwarden KDF type 1) */
+    bw_kdf_params_t argon2 = { .kdf = BW_KDF_ARGON2ID, .iterations = 2, .memory_mb = 16, .parallelism = 2 };
+    uint8_t mk_arg1[BW_KEY_LEN], mk_arg2[BW_KEY_LEN];
+    CHECK(bw_derive_master_key("argon2-secret-pass", "alice@example.com", &argon2, mk_arg1),
+          "Argon2id master key derivation");
+    CHECK(bw_derive_master_key("argon2-secret-pass", "ALICE@EXAMPLE.COM", &argon2, mk_arg2),
+          "Argon2id email normalization");
+    CHECK(memcmp(mk_arg1, mk_arg2, BW_KEY_LEN) == 0, "Argon2id deterministic output");
+    CHECK(memcmp(mk_arg1, mk1, BW_KEY_LEN) != 0, "Argon2id differs from PBKDF2");
+
+    /* HKDF-Expand-SHA256 stretch + user key wrap/unwrap + EncString type 2 */
+    bw_symkey_t stretched, user_key, unwrapped;
+    CHECK(bw_stretch_master_key(mk1, &stretched), "HKDF stretch master key");
+    CHECK(memcmp(stretched.enc_key, stretched.mac_key, BW_KEY_LEN) != 0, "enc and mac keys distinct");
+
+    CHECK(bw_generate_symkey(&user_key), "generate 64-byte user symkey");
+    uint8_t raw_uk[64];
+    memcpy(raw_uk, user_key.enc_key, 32);
+    memcpy(raw_uk + 32, user_key.mac_key, 32);
+    char *protected_uk = bw_encrypt_encstring_bytes(raw_uk, sizeof(raw_uk), &stretched);
+    CHECK(protected_uk && strncmp(protected_uk, "2.", 2) == 0, "encrypt protected user key type 2");
+    CHECK(bw_unwrap_user_key(protected_uk, &stretched, &unwrapped), "unwrap protected user key");
+    CHECK(memcmp(unwrapped.enc_key, user_key.enc_key, 32) == 0 &&
+          memcmp(unwrapped.mac_key, user_key.mac_key, 32) == 0, "unwrapped user key matches");
+
+    /* Tamper check on EncString type 2 HMAC */
+    char *enc = bw_encrypt_encstring_str("TopSecretVaultPassword!@#", &user_key);
+    CHECK(enc != NULL, "encrypt cipher string");
+    char *dec = bw_decrypt_encstring_str(enc, &user_key, NULL, 0);
+    CHECK(dec && strcmp(dec, "TopSecretVaultPassword!@#") == 0, "decrypt cipher string round-trip");
+    free(dec);
+
+    char *tampered = bw_strdup(enc);
+    size_t tlen = strlen(tampered);
+    tampered[tlen - 6] = (tampered[tlen - 6] == 'A') ? 'B' : 'A';
+    char *bad_dec = bw_decrypt_encstring_str(tampered, &user_key, NULL, 0);
+    CHECK(bad_dec == NULL, "HMAC tamper detection rejects modified ciphertext/MAC");
+    free(bad_dec);
+    free(tampered);
+    free(enc);
+    free(protected_uk);
+
+    /* RSA-2048-OAEP-SHA1 EncString type 4 (organization key unwrap) */
+    EVP_PKEY *rsa = EVP_RSA_gen(2048);
+    CHECK(rsa != NULL, "generate RSA-2048 test key");
+    if (rsa) {
+        int der_len = i2d_PrivateKey(rsa, NULL);
+        uint8_t *der = malloc((size_t)der_len);
+        unsigned char *dp = der;
+        i2d_PrivateKey(rsa, &dp);
+
+        EVP_PKEY_CTX *ectx = EVP_PKEY_CTX_new(rsa, NULL);
+        size_t ct_len = 0;
+        uint8_t org_secret[64];
+        memset(org_secret, 0x5A, sizeof(org_secret));
+        EVP_PKEY_encrypt_init(ectx);
+        EVP_PKEY_CTX_set_rsa_padding(ectx, RSA_PKCS1_OAEP_PADDING);
+        EVP_PKEY_CTX_set_rsa_oaep_md(ectx, EVP_sha1());
+        EVP_PKEY_CTX_set_rsa_mgf1_md(ectx, EVP_sha1());
+        EVP_PKEY_encrypt(ectx, NULL, &ct_len, org_secret, sizeof(org_secret));
+        uint8_t *ct = malloc(ct_len);
+        EVP_PKEY_encrypt(ectx, ct, &ct_len, org_secret, sizeof(org_secret));
+        EVP_PKEY_CTX_free(ectx);
+
+        char *ct_b64 = bw_b64_encode(ct, ct_len);
+        bw_strbuf_t es;
+        bw_sb_init(&es);
+        bw_sb_append(&es, "4.");
+        bw_sb_append(&es, ct_b64);
+
+        uint8_t *rsa_plain = NULL;
+        size_t rsa_plain_len = 0;
+        CHECK(bw_decrypt_encstring_bytes(es.buf, NULL, der, (size_t)der_len, &rsa_plain, &rsa_plain_len),
+              "RSA-2048-OAEP-SHA1 EncString type 4 decrypt");
+        CHECK(rsa_plain_len == 64 && memcmp(rsa_plain, org_secret, 64) == 0,
+              "RSA-2048-OAEP-SHA1 decrypted bytes match");
+
+        /* Type 6 (RSA+HMAC) without '|mac' MUST be rejected */
+        bw_strbuf_t bad6;
+        bw_sb_init(&bad6);
+        bw_sb_append(&bad6, "6.");
+        bw_sb_append(&bad6, ct_b64);
+        uint8_t *bad6_plain = NULL;
+        size_t bad6_len = 0;
+        CHECK(!bw_decrypt_encstring_bytes(bad6.buf, &user_key, der, (size_t)der_len, &bad6_plain, &bad6_len),
+              "RSA+HMAC type 6 rejects missing MAC separator");
+        free(bad6_plain);
+        bw_sb_free(&bad6);
+
+        free(rsa_plain);
+        bw_sb_free(&es);
+        free(ct_b64);
+        free(ct);
+        free(der);
+        EVP_PKEY_free(rsa);
+    }
+}
+
+static void test_totp(void) {
+    char code[16] = {0};
+    int rem = 0, per = 0;
+    /* RFC 6238 Appendix B: SHA-1 secret "12345678901234567890" at T=59 -> 94287082 (8 digits) */
+    CHECK(bw_totp_generate("otpauth://totp/Test:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&period=30",
+                           59, code, sizeof(code), &rem, &per),
+          "RFC 6238 8-digit TOTP");
+    CHECK(strcmp(code, "94287082") == 0, "RFC 6238 T=59 SHA1 equals 94287082");
+    CHECK(rem == 1 && per == 30, "RFC 6238 remaining=1 period=30");
+
+    /* Raw 6-digit Base32 secret */
+    CHECK(bw_totp_generate("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59, code, sizeof(code), NULL, NULL),
+          "raw base32 6-digit TOTP");
+    CHECK(strcmp(code, "287082") == 0, "RFC 6238 T=59 6-digit equals 287082");
+
+    /* Steam Guard 5-char TOTP */
+    CHECK(bw_totp_generate("steam://GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59, code, sizeof(code), NULL, NULL),
+          "steam:// 5-char TOTP");
+    CHECK(strlen(code) == 5, "steam:// TOTP code length == 5");
+
+    /* RFC 6238 Appendix B: SHA-256 (32-byte key "1234567890..." at T=59 -> 46119246) */
+    CHECK(bw_totp_generate("otpauth://totp/Test:sha256?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZA&algorithm=SHA256&digits=8&period=30",
+                           59, code, sizeof(code), NULL, NULL),
+          "RFC 6238 SHA256 TOTP");
+    CHECK(strcmp(code, "46119246") == 0, "RFC 6238 T=59 SHA256 equals 46119246");
+
+    /* RFC 6238 Appendix B: SHA-512 (64-byte key "1234567890..." at T=59 -> 90693936) */
+    CHECK(bw_totp_generate("otpauth://totp/Test:sha512?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQGEZDGNA&algorithm=SHA512&digits=8&period=30",
+                           59, code, sizeof(code), NULL, NULL),
+          "RFC 6238 SHA512 TOTP");
+    CHECK(strcmp(code, "90693936") == 0, "RFC 6238 T=59 SHA512 equals 90693936");
+
+    /* Passphrase generator */
+    char *pp = bw_generate_passphrase(5, '-', true, true);
+    CHECK(pp != NULL && strlen(pp) >= 15 && strchr(pp, '-') != NULL, "passphrase generator produces separated words");
+    bw_free_secret(pp);
+}
+
+static void test_uri_matching(void) {
+    CHECK(bw_uri_match_score("https://app.github.com/login", "https://github.com", BW_URI_MATCH_DEFAULT) > 0,
+          "subdomain matches base domain");
+    CHECK(bw_uri_match_score("https://evilgithub.com/login", "https://github.com", BW_URI_MATCH_DEFAULT) == 0,
+          "evil suffix domain rejected");
+    CHECK(bw_uri_match_score("https://login.bank.co.uk/auth", "https://bank.co.uk", BW_URI_MATCH_DOMAIN) > 0,
+          "multi-part TLD .co.uk matches");
+    CHECK(bw_uri_match_score("https://other.co.uk/auth", "https://bank.co.uk", BW_URI_MATCH_DOMAIN) == 0,
+          "different .co.uk domain rejected");
+    CHECK(bw_uri_match_score("https://app.example.com:8443/a", "https://app.example.com:8443/b", BW_URI_MATCH_HOST) > 0,
+          "host match with same port");
+    CHECK(bw_uri_match_score("https://app.example.com:8444/a", "https://app.example.com:8443/b", BW_URI_MATCH_HOST) == 0,
+          "host match rejects different port");
+    CHECK(bw_uri_match_score("https://a.com/admin/panel", "https://a.com/admin", BW_URI_MATCH_STARTS_WITH) > 0,
+          "starts_with match");
+    CHECK(bw_uri_match_score("https://a.com/login", "https://a.com/login", BW_URI_MATCH_EXACT) == 100,
+          "exact match");
+    CHECK(bw_uri_match_score("https://a.com/login", "https://a.com/login", BW_URI_MATCH_NEVER) == 0,
+          "never match");
+}
+
+static void test_sqlite_store(void) {
+    const char *path = "/tmp/ladybird_bw_test_vault.db";
+    unlink(path);
+
+    bw_stored_account_t in;
+    memset(&in, 0, sizeof(in));
+    in.server_url = bw_strdup("https://vault.example.test");
+    in.email = bw_strdup("alice@example.test");
+    in.device_id = bw_strdup("11111111-2222-4333-8444-555555555555");
+    in.protected_sym_key = bw_strdup("2.abc|def|ghi");
+    in.sync_json_enc = bw_strdup("2.sync|blob|mac");
+    in.kdf.kdf = BW_KDF_ARGON2ID;
+    in.kdf.iterations = 3;
+    in.kdf.memory_mb = 64;
+    in.kdf.parallelism = 4;
+    in.settings.vault_timeout_min = 30;
+    in.settings.clipboard_clear_sec = 15;
+
+    char err[256] = {0};
+    CHECK(bw_store_save(path, &in, err, sizeof(err)), "sqlite store save");
+    bw_stored_account_free(&in);
+
+    struct stat st;
+    CHECK(stat(path, &st) == 0 && (st.st_mode & 0777) == 0600, "sqlite store chmod 0600");
+
+    bw_stored_account_t out;
+    CHECK(bw_store_load(path, &out, err, sizeof(err)), "sqlite store load");
+    CHECK(out.email && strcmp(out.email, "alice@example.test") == 0, "sqlite email match");
+    CHECK(out.kdf.kdf == BW_KDF_ARGON2ID && out.kdf.memory_mb == 64, "sqlite kdf params match");
+    CHECK(out.settings.vault_timeout_min == 30 && out.settings.clipboard_clear_sec == 15, "sqlite settings round-trip");
+    bw_stored_account_free(&out);
+
+    CHECK(bw_store_clear(path, err, sizeof(err)), "sqlite store clear");
+}
+
+/* ---- Pure-C Mock Bitwarden + Login Page HTTP Server for Real Ladybird E2E ---- */
+typedef struct {
+    int listen_fd;
+    int port;
+    volatile int stop;
+    char *protected_sym_key;
+    char *sync_json;
+} mock_server_t;
+
+static void send_http(int fd, const char *status, const char *ctype, const char *body) {
+    char hdr[512];
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 %s\r\n"
+                        "Content-Type: %s\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Connection: close\r\n\r\n",
+                        status, ctype, strlen(body));
+    ssize_t w1 = send(fd, hdr, (size_t)hlen, 0);
+    ssize_t w2 = send(fd, body, strlen(body), 0);
+    (void)w1; (void)w2;
+}
+
+static void *mock_server_thread(void *arg) {
+    mock_server_t *srv = (mock_server_t *)arg;
+    while (!srv->stop) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(srv->listen_fd, &rfds);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+        if (select(srv->listen_fd + 1, &rfds, NULL, NULL, &tv) <= 0) continue;
+        int cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd < 0) continue;
+
+        char req[8192];
+        ssize_t n = recv(cfd, req, sizeof(req) - 1, 0);
+        if (n > 0) {
+            req[n] = '\0';
+            if (strncmp(req, "POST /identity/accounts/prelogin ", 33) == 0) {
+                send_http(cfd, "200 OK", "application/json",
+                          "{\"kdf\":0,\"kdfIterations\":5000,\"kdfMemory\":null,\"kdfParallelism\":null}");
+            } else if (strncmp(req, "POST /identity/connect/token ", 29) == 0) {
+                if (strstr(req, "grant_type=refresh_token")) {
+                    send_http(cfd, "200 OK", "application/json",
+                              "{\"access_token\":\"refreshed-jwt-999\",\"refresh_token\":\"refreshed-rt-888\"}");
+                } else if (strstr(req, "username=tfa%40test") && !strstr(req, "twoFactorToken=654321")) {
+                    send_http(cfd, "400 Bad Request", "application/json",
+                              "{\"TwoFactorProviders\":[\"0\",\"1\"],\"error\":\"invalid_grant\",\"error_description\":\"Two factor required.\"}");
+                } else if (strstr(req, "username=otp%40test") && !strstr(req, "newDeviceOtp=987654")) {
+                    send_http(cfd, "400 Bad Request", "application/json",
+                              "{\"error\":\"invalid_grant\",\"error_description\":\"newDeviceOtp required\"}");
+                } else {
+                    bw_strbuf_t resp;
+                    bw_sb_init(&resp);
+                    bw_sb_append(&resp, "{\"access_token\":\"mock-jwt-token-123\",\"refresh_token\":\"mock-rt-456\",\"Key\":");
+                    bw_sb_append_json_str(&resp, srv->protected_sym_key);
+                    bw_sb_append(&resp, ",\"Kdf\":0,\"KdfIterations\":5000}");
+                    send_http(cfd, "200 OK", "application/json", resp.buf);
+                    bw_sb_free(&resp);
+                }
+            } else if (strncmp(req, "POST /api/two-factor/send-email-login ", 38) == 0) {
+                send_http(cfd, "200 OK", "application/json", "{}");
+            } else if (strncmp(req, "POST /api/ciphers ", 18) == 0) {
+                send_http(cfd, "200 OK", "application/json", "{\"id\":\"created-1\"}");
+            } else if (strncmp(req, "PUT /api/ciphers/", 17) == 0 && strstr(req, "/delete ")) {
+                send_http(cfd, "200 OK", "application/json", "{}");
+            } else if (strncmp(req, "PUT /api/ciphers/", 17) == 0) {
+                bool preserved = strstr(req, "\"folderId\":\"fld-1\"") &&
+                                 strstr(req, "\"reprompt\":1") &&
+                                 strstr(req, "\"collectionIds\":[\"col-1\"]") &&
+                                 strstr(req, "\"linkedId\":100");
+                send_http(cfd, preserved ? "200 OK" : "400 Bad Request", "application/json",
+                          preserved ? "{\"id\":\"c1\"}" : "{\"error\":\"missing preserved metadata\"}");
+            } else if (strncmp(req, "GET /api/sync", 13) == 0) {
+                send_http(cfd, "200 OK", "application/json", srv->sync_json);
+            } else if (strncmp(req, "GET /login ", 11) == 0) {
+                const char *page =
+                    "<!DOCTYPE html><html><head><title>Ladybird Login Test</title></head>"
+                    "<body><form id=\"f\">"
+                    "<input id=\"u\" name=\"username\" type=\"text\" autocomplete=\"username\">"
+                    "<input id=\"p\" name=\"password\" type=\"password\" autocomplete=\"current-password\">"
+                    "<input id=\"o\" name=\"otp\" type=\"text\" autocomplete=\"one-time-code\">"
+                    "</form></body></html>";
+                send_http(cfd, "200 OK", "text/html; charset=utf-8", page);
+            } else {
+                send_http(cfd, "404 Not Found", "text/plain", "not found");
+            }
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_e2e_real_ladybird_webdriver(void) {
+    printf("Running LIVE E2E test: Mock Bitwarden API + REAL Ladybird WebDriver autofill...\n");
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0, "create mock server socket");
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0, "bind mock server");
+    CHECK(listen(lfd, 16) == 0, "listen mock server");
+    socklen_t alen = sizeof(addr);
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    int mock_port = ntohs(addr.sin_port);
+
+    /* Prepare real Bitwarden-encrypted vault payload */
+    const char *email = "alice@ladybird.org";
+    const char *master_pw = "FilC-MemorySafe-MasterPass!99";
+    bw_kdf_params_t kdf = { .kdf = BW_KDF_PBKDF2_SHA256, .iterations = 5000 };
+    uint8_t mk[BW_KEY_LEN];
+    bw_symkey_t stretched, user_key;
+    bw_derive_master_key(master_pw, email, &kdf, mk);
+    bw_stretch_master_key(mk, &stretched);
+    bw_generate_symkey(&user_key);
+
+    uint8_t raw_uk[64];
+    memcpy(raw_uk, user_key.enc_key, 32);
+    memcpy(raw_uk + 32, user_key.mac_key, 32);
+    char *protected_uk = bw_encrypt_encstring_bytes(raw_uk, sizeof(raw_uk), &stretched);
+
+    char login_url[128];
+    snprintf(login_url, sizeof(login_url), "http://127.0.0.1:%d/login", mock_port);
+    char *enc_name = bw_encrypt_encstring_str("Ladybird Test Portal", &user_key);
+    char *enc_user = bw_encrypt_encstring_str("alice@ladybird.org", &user_key);
+    char *enc_pass = bw_encrypt_encstring_str("S3cur3!Ladybird#2026", &user_key);
+    char *enc_totp = bw_encrypt_encstring_str("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", &user_key);
+    char *enc_uri = bw_encrypt_encstring_str(login_url, &user_key);
+    char *enc_cname = bw_encrypt_encstring_str("Corporate Visa", &user_key);
+    char *enc_holder = bw_encrypt_encstring_str("Alice Ladybird", &user_key);
+    char *enc_brand = bw_encrypt_encstring_str("Visa", &user_key);
+    char *enc_num = bw_encrypt_encstring_str("4111111111111111", &user_key);
+    char *enc_iname = bw_encrypt_encstring_str("Alice Identity", &user_key);
+    char *enc_first = bw_encrypt_encstring_str("Alice", &user_key);
+    char *enc_idmail = bw_encrypt_encstring_str("alice@id.test", &user_key);
+
+    bw_strbuf_t sync;
+    bw_sb_init(&sync);
+    bw_sb_append(&sync, "{\"profile\":{\"id\":\"u1\"},\"folders\":[],\"ciphers\":[{\"id\":\"c1\",\"type\":1,\"favorite\":true,\"name\":");
+    bw_sb_append_json_str(&sync, enc_name);
+    bw_sb_append(&sync, ",\"login\":{\"username\":");
+    bw_sb_append_json_str(&sync, enc_user);
+    bw_sb_append(&sync, ",\"password\":");
+    bw_sb_append_json_str(&sync, enc_pass);
+    bw_sb_append(&sync, ",\"totp\":");
+    bw_sb_append_json_str(&sync, enc_totp);
+    bw_sb_append(&sync, ",\"uris\":[{\"match\":1,\"uri\":");
+    bw_sb_append_json_str(&sync, enc_uri);
+    bw_sb_append(&sync, "}]}},{\"id\":\"c2\",\"type\":3,\"favorite\":false,\"name\":");
+    bw_sb_append_json_str(&sync, enc_cname);
+    bw_sb_append(&sync, ",\"card\":{\"cardholderName\":");
+    bw_sb_append_json_str(&sync, enc_holder);
+    bw_sb_append(&sync, ",\"brand\":");
+    bw_sb_append_json_str(&sync, enc_brand);
+    bw_sb_append(&sync, ",\"number\":");
+    bw_sb_append_json_str(&sync, enc_num);
+    bw_sb_append(&sync, "}},{\"id\":\"c3\",\"type\":4,\"favorite\":false,\"name\":");
+    bw_sb_append_json_str(&sync, enc_iname);
+    bw_sb_append(&sync, ",\"identity\":{\"firstName\":");
+    bw_sb_append_json_str(&sync, enc_first);
+    bw_sb_append(&sync, ",\"email\":");
+    bw_sb_append_json_str(&sync, enc_idmail);
+    bw_sb_append(&sync, "}}]}");
+
+    free(enc_name); free(enc_user); free(enc_pass); free(enc_totp); free(enc_uri);
+    free(enc_cname); free(enc_holder); free(enc_brand); free(enc_num);
+    free(enc_iname); free(enc_first); free(enc_idmail);
+
+    mock_server_t srv = {
+        .listen_fd = lfd,
+        .port = mock_port,
+        .stop = 0,
+        .protected_sym_key = protected_uk,
+        .sync_json = sync.buf
+    };
+    pthread_t th;
+    pthread_create(&th, NULL, mock_server_thread, &srv);
+
+    /* Run full Bitwarden API flow: prelogin -> login -> sync -> decrypt */
+    char server_url[128];
+    snprintf(server_url, sizeof(server_url), "http://127.0.0.1:%d", mock_port);
+    char err[256] = {0};
+    bw_kdf_params_t fetched_kdf;
+    CHECK(bw_api_prelogin(server_url, email, &fetched_kdf, err, sizeof(err)), "API prelogin");
+    CHECK(fetched_kdf.iterations == 5000, "API prelogin iterations");
+
+    char *pwhash = bw_derive_master_password_hash(mk, master_pw);
+    bw_login_resp_t lresp;
+    CHECK(bw_api_login_password(server_url, email, pwhash, "test-dev-1", -1, NULL, NULL, &lresp), "API login");
+    bw_free_secret(pwhash);
+
+    char *fetched_sync = NULL;
+    CHECK(bw_api_sync(server_url, lresp.access_token, &fetched_sync, err, sizeof(err)), "API sync");
+
+    bw_vault_t vault;
+    bw_vault_init(&vault);
+    CHECK(bw_vault_unlock_with_password(&vault, master_pw, email, &fetched_kdf,
+                                        lresp.protected_sym_key, lresp.protected_private_key,
+                                        fetched_sync, err, sizeof(err)),
+          "unlock & decrypt synced vault");
+    CHECK(vault.cipher_count == 3, "decrypted login + card + identity ciphers");
+    CHECK(vault.cipher_count == 3 && vault.ciphers[1].card_number &&
+          strcmp(vault.ciphers[1].card_number, "4111111111111111") == 0, "card cipher decrypted");
+    CHECK(vault.cipher_count == 3 && vault.ciphers[2].id_email &&
+          strcmp(vault.ciphers[2].id_email, "alice@id.test") == 0, "identity cipher decrypted");
+
+    /* Launch REAL Ladybird via ladybird-driver --headless */
+    bw_lb_conn_t lb;
+    bw_lb_init(&lb);
+    int wd_port = 19555;
+    bool launched = bw_lb_launch_webdriver(&lb, "/opt/ladybird/usr/bin/ladybird-driver",
+                                           wd_port, true, NULL, NULL, login_url);
+    CHECK(launched, "launch real ladybird-driver --headless");
+    if (launched) {
+        bw_browser_tab_t tab;
+        CHECK(bw_lb_get_active_tab(&lb, &tab), "get active tab from real Ladybird");
+        CHECK(tab.url && strcmp(tab.url, login_url) == 0, "active tab URL matches mock login page");
+
+        bw_match_t *matches = NULL;
+        size_t mcnt = bw_vault_match_url(&vault, tab.url, &matches);
+        CHECK(mcnt == 1, "vault URL matcher found login for active Ladybird tab");
+
+        if (mcnt > 0) {
+            const bw_cipher_t *c = &vault.ciphers[matches[0].cipher_index];
+            char totp_code[16] = {0};
+            CHECK(bw_totp_generate(c->totp, time(NULL), totp_code, sizeof(totp_code), NULL, NULL),
+                  "generate live TOTP code");
+
+            int filled = 0;
+            CHECK(bw_lb_autofill(&lb, c->username, c->password, totp_code, &filled),
+                  "autofill real Ladybird login form (ZERO JavaScript!)");
+            CHECK(filled == 3, "filled all 3 inputs (username, password, TOTP) in real Ladybird");
+
+            /* Verify live DOM values directly via WebDriver /property/value */
+            bw_form_fields_t verify;
+            CHECK(bw_lb_detect_form_fields(&lb, true, &verify), "read back live DOM values from Ladybird");
+            CHECK(verify.username_value && strcmp(verify.username_value, "alice@ladybird.org") == 0,
+                  "real Ladybird DOM username input == alice@ladybird.org");
+            CHECK(verify.password_value && strcmp(verify.password_value, "S3cur3!Ladybird#2026") == 0,
+                  "real Ladybird DOM password input == S3cur3!Ladybird#2026");
+
+            char *otp_val = NULL;
+            CHECK(verify.totp_elem_id &&
+                  bw_lb_get_element_property(&lb, verify.totp_elem_id, "value", &otp_val) &&
+                  strcmp(otp_val, totp_code) == 0,
+                  "real Ladybird DOM TOTP input == generated TOTP code");
+            free(otp_val);
+            bw_lb_free_form_fields(&verify);
+        }
+        free(matches);
+        free(tab.id); free(tab.title); free(tab.url);
+    }
+
+    bw_lb_close(&lb);
+    bw_vault_free(&vault);
+    bw_login_resp_free(&lresp);
+    free(fetched_sync);
+
+    srv.stop = 1;
+    pthread_join(th, NULL);
+    close(lfd);
+    bw_sb_free(&sync);
+    free(protected_uk);
+}
+
+static void test_e2e_real_ladybird_devtools(void) {
+    printf("Running LIVE E2E test: REAL Ladybird Firefox DevTools RDP tab inspection...\n");
+    int dt_port = 19622;
+    char dt_arg[32];
+    snprintf(dt_arg, sizeof(dt_arg), "--devtools=%d", dt_port);
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        execl("/opt/ladybird/usr/bin/ladybird", "ladybird",
+              "--headless=manual", "--temporary-profile", dt_arg, "about:blank", (char *)NULL);
+        _exit(127);
+    }
+
+    bw_lb_conn_t lb;
+    bw_lb_init(&lb);
+    bool connected = false;
+    for (int i = 0; i < 40; i++) {
+        if (bw_lb_connect_devtools(&lb, "127.0.0.1", dt_port)) {
+            connected = true;
+            break;
+        }
+        usleep(100000);
+    }
+    CHECK(connected, "connect to real Ladybird DevTools RDP");
+    if (connected) {
+        bw_browser_tab_t *tabs = NULL;
+        size_t count = 0;
+        CHECK(bw_lb_list_tabs(&lb, &tabs, &count) && count >= 1, "listTabs from real Ladybird DevTools");
+        if (count >= 1) {
+            CHECK(tabs[0].url && strcmp(tabs[0].url, "about:blank") == 0,
+                  "DevTools tab[0] URL is about:blank");
+        }
+        bw_lb_free_tabs(tabs, count);
+    }
+    bw_lb_close(&lb);
+
+    if (pid > 0) {
+        kill(pid, SIGTERM);
+        usleep(200000);
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+    }
+}
+
+static void test_live_x11_gui(void) {
+    if (!getenv("DISPLAY")) {
+        printf("Skipping X11 GUI smoke test (DISPLAY unset).\n");
+        return;
+    }
+    printf("Running LIVE X11 Browser-Attached Extension smoke test on DISPLAY=%s...\n", getenv("DISPLAY"));
+    char err[256] = {0};
+    bw_x11_conn_t *x11 = bw_x11_connect(err, sizeof(err));
+    CHECK(x11 != NULL, "connect to X11 display");
+    if (x11) {
+        CHECK(bw_x11_has_xtest(x11), "X11 XTEST extension available for auto-type autofill");
+        uint32_t lb_xid = 0;
+        int lb_w = 0, lb_h = 0;
+        if (bw_x11_find_ladybird(x11, &lb_xid, &lb_w, &lb_h)) {
+            int ch = bw_x11_detect_chrome_height(x11, lb_xid, lb_w);
+            printf("  Found live Ladybird window 0x%x (%dx%d, chrome_h=%d)\n", lb_xid, lb_w, lb_h, ch);
+            CHECK(ch >= 60 && ch <= 200, "detected Ladybird chrome height");
+            char *title = bw_x11_get_window_title(x11, lb_xid);
+            CHECK(title != NULL && title[0] != '\0', "read live Ladybird X11 window title");
+            free(title);
+        }
+        bw_x11_disconnect(x11);
+    }
+
+    /* Verify pure-C23 TrueType anti-aliased font loading & rasterization */
+    bw_ttf_font_t *ttf = bw_ttf_load("/usr/share/fonts/liberation/LiberationSans-Regular.ttf");
+    CHECK(ttf != NULL, "load LiberationSans-Regular.ttf in pure C23");
+    if (ttf) {
+        int mw = bw_ttf_measure_width(ttf, 14, "Bitwarden");
+        CHECK(mw > 30 && mw < 120, "TrueType proportional width measurement");
+        uint32_t fb[128 * 32];
+        memset(fb, 0, sizeof(fb));
+        bw_ttf_draw_text(ttf, 14, fb, 128, 32, 4, 4, "Bitwarden", 0xFFFFFF, 120);
+        int lit = 0;
+        for (size_t i = 0; i < 128 * 32; i++) if (fb[i] != 0) lit++;
+        CHECK(lit > 50, "TrueType anti-aliased scanline rasterizer produced pixels");
+        bw_ttf_free(ttf);
+    }
+
+    bw_vault_t vault;
+    bw_vault_init(&vault);
+    bw_lb_conn_t lb;
+    bw_lb_init(&lb);
+
+    /* Smoke test 1: Attached Login screen + Toolbar Shield inside Ladybird */
+    bw_gui_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.db_path = "/tmp/ladybird_bw_nonexistent_gui_smoke.db";
+    opts.headless_smoke_frames = true;
+    CHECK(bw_gui_run(&vault, &lb, &opts) == 0, "Attached X11 Extension (Shield + Login popup) renders and closes cleanly");
+
+    /* Smoke test 2: Attached Unlocked Vault screen + Toolbar Shield inside Ladybird */
+    vault.unlocked = true;
+    vault.email = bw_strdup("alice@ladybird.org");
+    vault.server_url = bw_strdup("https://vault.bitwarden.com");
+    CHECK(bw_gui_run(&vault, &lb, &opts) == 0, "Attached X11 Extension (Shield + Vault popup) renders and closes cleanly");
+
+    bw_lb_close(&lb);
+    bw_vault_free(&vault);
+}
+
+static void test_api_crud_and_auth(void) {
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(lfd >= 0, "create mock CRUD server socket");
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0, "bind mock CRUD server");
+    CHECK(listen(lfd, 16) == 0, "listen mock CRUD server");
+    socklen_t alen = sizeof(addr);
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    int port = ntohs(addr.sin_port);
+
+    bw_symkey_t key;
+    bw_generate_symkey(&key);
+    mock_server_t srv = {
+        .listen_fd = lfd,
+        .port = port,
+        .stop = 0,
+        .protected_sym_key = "2.dummy|dummy|dummy",
+        .sync_json = "{}"
+    };
+    pthread_t th;
+    pthread_create(&th, NULL, mock_server_thread, &srv);
+
+    char url[128], err[256] = {0};
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d", port);
+
+    /* 1. Create, Update (preserving folderId/reprompt/collectionIds/fields/linkedId/uris), Soft-Delete */
+    bw_login_draft_t draft = {
+        .name = "My Portal", .uri = "https://portal.example.com",
+        .username = "alice", .password = "S3cr3t!", .totp = "JBSWY3DPEHPK3PXP",
+        .notes = "note", .favorite = true
+    };
+    CHECK(bw_api_create_login_cipher(url, "mock-jwt", &key, &draft, err, sizeof(err)),
+          "API create login cipher");
+
+    bw_login_uri_t uris[2] = {
+        { .uri = "https://portal.example.com", .match_type = BW_URI_MATCH_HOST },
+        { .uri = "https://alt.example.com", .match_type = BW_URI_MATCH_DOMAIN }
+    };
+    bw_custom_field_t flds[1] = {
+        { .name = "PIN", .value = "1234", .type = BW_FIELD_HIDDEN, .has_linked_id = true, .linked_id = 100 }
+    };
+    char *colls[1] = { "col-1" };
+    bw_cipher_t orig;
+    memset(&orig, 0, sizeof(orig));
+    orig.id = "c1";
+    orig.folder_id = "fld-1";
+    orig.reprompt = 1;
+    orig.collection_ids = colls;
+    orig.collection_id_count = 1;
+    orig.uris = uris;
+    orig.uri_count = 2;
+    orig.fields = flds;
+    orig.field_count = 1;
+    CHECK(bw_api_update_login_cipher(url, "mock-jwt", &key, &orig, &draft, err, sizeof(err)),
+          "API update login cipher preserves folderId/reprompt/collectionIds/linkedId");
+    CHECK(bw_api_soft_delete_cipher(url, "mock-jwt", "c1", err, sizeof(err)),
+          "API soft-delete cipher");
+
+    /* 2. Token refresh */
+    char *new_at = NULL, *new_rt = NULL;
+    CHECK(bw_api_refresh_token(url, "old-rt", &new_at, &new_rt, err, sizeof(err)), "API refresh token");
+    CHECK(new_at && strcmp(new_at, "refreshed-jwt-999") == 0, "API refresh returned new access_token");
+    CHECK(new_rt && strcmp(new_rt, "refreshed-rt-888") == 0, "API refresh returned new refresh_token");
+    bw_free_secret(new_at); bw_free_secret(new_rt);
+
+    /* 3. API Key login */
+    bw_login_resp_t lresp;
+    CHECK(bw_api_login_apikey(url, "user.123", "secret-xyz", "dev-1", &lresp), "API key login");
+    CHECK(lresp.access_token && strcmp(lresp.access_token, "mock-jwt-token-123") == 0, "API key login token");
+    bw_login_resp_free(&lresp);
+
+    /* 4. 2FA required -> Email 2FA trigger -> retry */
+    CHECK(!bw_api_login_password(url, "tfa@test", "hash", "dev-2", -1, NULL, NULL, &lresp) &&
+          lresp.two_factor_required, "API 2FA required detected");
+    bw_login_resp_free(&lresp);
+    CHECK(bw_api_send_email_2fa(url, "tfa@test", "hash", err, sizeof(err)),
+          "API send-email-login triggers Email 2FA");
+    CHECK(bw_api_login_password(url, "tfa@test", "hash", "dev-2", 0, "654321", NULL, &lresp),
+          "API 2FA retry succeeds");
+    bw_login_resp_free(&lresp);
+
+    /* 5. New Device OTP required -> retry */
+    CHECK(!bw_api_login_password(url, "otp@test", "hash", "dev-3", -1, NULL, NULL, &lresp) &&
+          lresp.new_device_otp_required, "API New Device OTP required detected");
+    bw_login_resp_free(&lresp);
+    CHECK(bw_api_login_password(url, "otp@test", "hash", "dev-3", -1, NULL, "987654", &lresp),
+          "API New Device OTP retry succeeds");
+    bw_login_resp_free(&lresp);
+
+    /* 6. Org key isolation: missing org key MUST return NULL, never personal user_key */
+    bw_vault_t v;
+    bw_vault_init(&v);
+    v.user_key = key;
+    CHECK(bw_vault_cipher_key(&v, NULL) == &v.user_key, "personal cipher uses user_key");
+    CHECK(bw_vault_cipher_key(&v, "missing-org-id") == NULL, "missing org key returns NULL (no user_key fallback)");
+    bw_vault_free(&v);
+
+    srv.stop = 1;
+    pthread_join(th, NULL);
+    close(lfd);
+}
+
+int main(void) {
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    test_json();
+    test_base64_base32();
+    test_bitwarden_crypto();
+    test_totp();
+    test_uri_matching();
+    test_sqlite_store();
+    test_api_crud_and_auth();
+    test_e2e_real_ladybird_webdriver();
+    test_e2e_real_ladybird_devtools();
+    test_live_x11_gui();
+    curl_global_cleanup();
+
+    printf("\n=== Fil-C Test Summary: %d passed, %d failed ===\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

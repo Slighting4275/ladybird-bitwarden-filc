@@ -650,15 +650,12 @@ bw_atspi_result_t bw_atspi_ladybird_url(bw_atspi_t *a, const char *window_title,
     out[0] = '\0';
     if (a->broken) return BW_ATSPI_ERROR;
 
-    /* Fast path: the window and field found last time, if that window still carries this
-       title (or on Wayland where title is NULL, the cached field still shows). */
-    if (a->have_cache) {
-        bool title_ok = !window_title;
-        if (window_title) {
-            char fname[512];
-            title_ok = get_name(a, &a->cache_frame, fname, sizeof(fname)) && strcmp(fname, window_title) == 0;
-        }
-        if (title_ok) {
+    /* Fast path: the window and field found last time, if we have a concrete window_title
+       that still matches (when window_title is NULL on pure Wayland, always re-scan via
+       find_frame so opening a second Ladybird window is detected as ambiguous). */
+    if (a->have_cache && window_title) {
+        char fname[512];
+        if (get_name(a, &a->cache_frame, fname, sizeof(fname)) && strcmp(fname, window_title) == 0) {
             bw_atspi_result_t r = read_field(a, &a->cache_field, out, cap);
             if (r != BW_ATSPI_NOT_FOUND) return a->broken ? BW_ATSPI_ERROR : r;
         }

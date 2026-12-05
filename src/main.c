@@ -200,10 +200,11 @@ static int cmd_install(const char *self_exe) {
         "Description=Bitwarden Extension Watcher for Ladybird Browser (Fil-C)\n"
         "After=graphical-session.target\n\n"
         "[Service]\n"
-        "Type=simple\n"
-        "Environment=DISPLAY=%s\n"
-        "Environment=XAUTHORITY=%s\n",
-        (disp && disp[0]) ? disp : ":0", xauth);
+        "Type=simple\n");
+    if (disp && disp[0]) {
+        fprintf(sf, "Environment=DISPLAY=%s\n", disp);
+        fprintf(sf, "Environment=XAUTHORITY=%s\n", xauth);
+    }
     if (wl && wl[0]) fprintf(sf, "Environment=WAYLAND_DISPLAY=%s\n", wl);
     if (xdg_rt && xdg_rt[0]) fprintf(sf, "Environment=XDG_RUNTIME_DIR=%s\n", xdg_rt);
     if (dbus_addr && dbus_addr[0]) fprintf(sf, "Environment=DBUS_SESSION_BUS_ADDRESS=%s\n", dbus_addr);
@@ -585,18 +586,34 @@ int main(int argc, char **argv) {
                 if (kfd > 2) { gopts.key_link = true; gopts.key_fd = kfd; }
             }
         }
-        daemonize_if_requested(foreground);
-        bw_vault_t vault;
-        bw_vault_init(&vault);
-        if (gopts.key_link) {
-            /* Unlocked earlier in this desktop session: the watch daemon hands the key over. */
-            bw_keyhold_adopt(gopts.key_fd, &vault, db_path);
+        if (!getenv("DISPLAY")) {
+            /* Pure Wayland (no XWayland) or headless terminal: fall back to the ncurses TUI. */
+            bw_vault_t vault;
+            bw_vault_init(&vault);
+            if (!unlock_from_store(&vault, db_path, NULL, err, sizeof(err))) {
+                fprintf(stderr, "Error: %s\n", err);
+                rc = 1;
+            } else {
+                bw_lb_conn_t lb;
+                bw_lb_init(&lb);
+                rc = bw_tui_run(&vault, &lb, db_path, bw_session_sync);
+                bw_lb_close(&lb);
+            }
+            bw_vault_free(&vault);
+        } else {
+            daemonize_if_requested(foreground);
+            bw_vault_t vault;
+            bw_vault_init(&vault);
+            if (gopts.key_link) {
+                /* Unlocked earlier in this desktop session: the watch daemon hands the key over. */
+                bw_keyhold_adopt(gopts.key_fd, &vault, db_path);
+            }
+            bw_lb_conn_t lb;
+            bw_lb_init(&lb);
+            rc = run_gui_instance(&vault, &lb, &gopts);
+            bw_lb_close(&lb);
+            bw_vault_free(&vault);
         }
-        bw_lb_conn_t lb;
-        bw_lb_init(&lb);
-        rc = run_gui_instance(&vault, &lb, &gopts);
-        bw_lb_close(&lb);
-        bw_vault_free(&vault);
     } else if (strcmp(cmd, "login") == 0) {
         rc = cmd_login(argc - 2, argv + 2, db_path);
     } else if (strcmp(cmd, "logout") == 0) {

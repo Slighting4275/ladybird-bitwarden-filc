@@ -823,6 +823,93 @@ static void test_review_fixes(void) {
     bw_vault_free(&v);
 }
 
+/* Regression: wrong logins shown as the user browses (window-title guessing and
+   DevTools tab picking turned "unknown site" into a wrong site). */
+static size_t title_matches(const bw_vault_t *v, const char *title, char *out, size_t cap) {
+    bw_match_t *m = NULL;
+    size_t n = bw_vault_match_title(v, title, &m);
+    out[0] = '\0';
+    for (size_t i = 0; i < n; i++) {
+        strncat(out, v->ciphers[m[i].cipher_index].name, cap - strlen(out) - 1);
+        strncat(out, ";", cap - strlen(out) - 1);
+    }
+    free(m);
+    return n;
+}
+
+static void test_site_matching(void) {
+    static const struct { const char *name, *uri; } fx[] = {
+        { "GitHub", "https://github.com/login" }, { "GitLab", "https://gitlab.com" },
+        { "Google", "https://accounts.google.com" }, { "Amazon", "https://www.amazon.com" },
+        { "Reddit", "https://www.reddit.com" }, { "Hacker News", "https://news.ycombinator.com" },
+        { "Work email", "https://mail.example-corp.com" },
+    };
+    size_t nfx = sizeof(fx) / sizeof(fx[0]);
+    bw_vault_t v;
+    bw_vault_init(&v);
+    v.unlocked = true;
+    v.cipher_count = nfx;
+    v.ciphers = calloc(nfx, sizeof(bw_cipher_t));
+    for (size_t i = 0; i < nfx; i++) {
+        v.ciphers[i].type = BW_CIPHER_LOGIN;
+        v.ciphers[i].name = bw_strdup(fx[i].name);
+        v.ciphers[i].uri_count = 1;
+        v.ciphers[i].uris = calloc(1, sizeof(bw_login_uri_t));
+        v.ciphers[i].uris[0].uri = bw_strdup(fx[i].uri);
+        v.ciphers[i].uris[0].match_type = BW_URI_MATCH_DEFAULT;
+    }
+    char got[256];
+
+    /* The site's own pages still match from the title. */
+    CHECK(title_matches(&v, "Sign in to GitHub · GitHub - Ladybird", got, sizeof(got)) == 1 &&
+          strcmp(got, "GitHub;") == 0, "title: GitHub sign-in page shows GitHub");
+    CHECK(title_matches(&v, "Sign in · GitLab - Ladybird", got, sizeof(got)) == 1 &&
+          strcmp(got, "GitLab;") == 0, "title: GitLab sign-in page shows GitLab");
+    CHECK(title_matches(&v, "Log In | Reddit - Ladybird", got, sizeof(got)) == 1 &&
+          strcmp(got, "Reddit;") == 0, "title: Reddit login page shows Reddit");
+    CHECK(title_matches(&v, "Login | Hacker News - Ladybird", got, sizeof(got)) == 1 &&
+          strcmp(got, "Hacker News;") == 0, "title: Hacker News login shows Hacker News");
+
+    /* Pages that only mention a site must not show that site's logins. */
+    CHECK(title_matches(&v, "Search · gitlab · GitHub - Ladybird", got, sizeof(got)) == 1 &&
+          strcmp(got, "GitHub;") == 0, "title: GitHub search for 'gitlab' shows only GitHub");
+    CHECK(title_matches(&v, "amazon - Google Search - Ladybird", got, sizeof(got)) == 1 &&
+          strcmp(got, "Google;") == 0, "title: a Google search for 'amazon' shows Google only, not Amazon");
+    CHECK(title_matches(&v, "Reddit - Wikipedia - Ladybird", got, sizeof(got)) == 0,
+          "title: Wikipedia article about Reddit shows no Reddit login");
+    CHECK(title_matches(&v, "Gmail - Ladybird", got, sizeof(got)) == 0,
+          "title: Gmail does not show the 'mail.' work login");
+    CHECK(title_matches(&v, "github login at DuckDuckGo - Ladybird", got, sizeof(got)) == 0,
+          "title: DuckDuckGo search for 'github login' shows no GitHub login");
+    bw_vault_free(&v);
+
+    /* DevTools has no selected-tab flag: an ambiguous window title must give "unknown",
+       never another tab. */
+    bw_browser_tab_t tabs[4] = {
+        { .id = "t0", .title = "Welcome",    .url = "about:welcome" },
+        { .id = "t1", .title = "Other page", .url = "https://other.example.test/" },
+        { .id = "t2", .title = "Sign in",    .url = "https://b.example.test/login" },
+        { .id = "t3", .title = "Sign in",    .url = "https://a.example.test/login" },
+    };
+    CHECK(bw_lb_pick_tab_for_title(tabs, 4, "Other page - Ladybird") == 1,
+          "tab pick: unique title picks that tab");
+    CHECK(bw_lb_pick_tab_for_title(tabs, 4, "Sign in - Ladybird") == -1,
+          "tab pick: same title on two different sites is unknown");
+    CHECK(bw_lb_pick_tab_for_title(tabs, 4, "Loading... - Ladybird") == -1,
+          "tab pick: title matching no tab is unknown, not the last tab");
+    CHECK(bw_lb_pick_tab_for_title(tabs, 4, "Ladybird") == -1,
+          "tab pick: bare window title is unknown");
+    bw_browser_tab_t same_site[2] = {
+        { .id = "s0", .title = "Inbox", .url = "https://mail.example.test/a" },
+        { .id = "s1", .title = "Inbox", .url = "https://mail.example.test/b" },
+    };
+    CHECK(bw_lb_pick_tab_for_title(same_site, 2, "Inbox - Ladybird") == 0,
+          "tab pick: same title on the same site is fine");
+    bw_browser_tab_t one[1] = { { .id = "o0", .title = "Example", .url = "https://one.example.test/" } };
+    CHECK(bw_lb_pick_tab_for_title(one, 1, "Loading... - Ladybird") == 0,
+          "tab pick: a single tab is the active one");
+}
+
 int main(void) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     test_json();
@@ -832,6 +919,7 @@ int main(void) {
     test_uri_matching();
     test_sqlite_store();
     test_review_fixes();
+    test_site_matching();
     test_api_crud_and_auth();
     test_e2e_real_ladybird_webdriver();
     test_e2e_real_ladybird_devtools();

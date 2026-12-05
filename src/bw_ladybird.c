@@ -571,6 +571,52 @@ bool bw_lb_list_tabs(bw_lb_conn_t *c,
     return false;
 }
 
+/* Host part of a URL, lowercased, into out ("" when there is none). */
+static void url_host(const char *url, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!url) return;
+    const char *p = strstr(url, "://");
+    if (!p) return;
+    p += 3;
+    size_t n = 0;
+    while (p[n] && p[n] != '/' && p[n] != ':' && p[n] != '?' && p[n] != '#' && n + 1 < cap) {
+        out[n] = (char)tolower((unsigned char)p[n]);
+        n++;
+    }
+    out[n] = '\0';
+}
+
+long bw_lb_pick_tab_for_title(const bw_browser_tab_t *tabs, size_t count,
+                              const char *x11_window_title) {
+    if (!tabs || count == 0) return -1;
+    if (count == 1) return 0; /* only one tab: it is the one shown */
+    if (!x11_window_title || !x11_window_title[0]) return -1;
+
+    char clean[512];
+    snprintf(clean, sizeof(clean), "%s", x11_window_title);
+    size_t clen = strlen(clean);
+    const char *suf = " - Ladybird";
+    size_t slen = strlen(suf);
+    if (clen > slen && strcmp(clean + clen - slen, suf) == 0) clean[clen - slen] = '\0';
+
+    /* Tabs whose title is exactly the window's. Several are fine only if they are all on
+       the same host (they would show the same logins); otherwise the shown tab is unknown. */
+    long pick = -1;
+    char pick_host[256] = "";
+    for (size_t i = 0; i < count; i++) {
+        if (!tabs[i].title || strcmp(tabs[i].title, clean) != 0) continue;
+        char host[256];
+        url_host(tabs[i].url, host, sizeof(host));
+        if (pick < 0) {
+            pick = (long)i;
+            snprintf(pick_host, sizeof(pick_host), "%s", host);
+        } else if (strcmp(host, pick_host) != 0) {
+            return -1;
+        }
+    }
+    return pick;
+}
+
 bool bw_lb_find_active_tab_by_title(bw_lb_conn_t *c,
                                     const char *x11_window_title,
                                     bw_browser_tab_t *out_tab) {
@@ -587,35 +633,12 @@ bool bw_lb_find_active_tab_by_title(bw_lb_conn_t *c,
         return false;
     }
 
-    size_t pick = count - 1;
-    if (x11_window_title && x11_window_title[0]) {
-        /* Strip trailing " - Ladybird" suffix from X11 window title */
-        char clean[512];
-        snprintf(clean, sizeof(clean), "%s", x11_window_title);
-        size_t clen = strlen(clean);
-        const char *suf = " - Ladybird";
-        size_t slen = strlen(suf);
-        if (clen > slen && strcmp(clean + clen - slen, suf) == 0) {
-            clean[clen - slen] = '\0';
-        }
-        bool matched = false;
-        for (size_t i = 0; i < count; i++) {
-            if (tabs[i].title && strcmp(tabs[i].title, clean) == 0) {
-                pick = i;
-                matched = true;
-                break;
-            }
-        }
-        if (!matched) {
-            for (size_t i = 0; i < count; i++) {
-                if (tabs[i].title && tabs[i].title[0] && strstr(clean, tabs[i].title)) {
-                    pick = i;
-                    break;
-                }
-            }
-        }
+    long picked = bw_lb_pick_tab_for_title(tabs, count, x11_window_title);
+    if (picked < 0) {
+        bw_lb_free_tabs(tabs, count);
+        return false;
     }
-
+    size_t pick = (size_t)picked;
     out_tab->id = bw_strdup(tabs[pick].id);
     out_tab->title = bw_strdup(tabs[pick].title);
     out_tab->url = bw_strdup(tabs[pick].url);

@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 void bw_vault_init(bw_vault_t *v) {
     memset(v, 0, sizeof(*v));
@@ -644,4 +645,94 @@ const char *bw_vault_folder_name(const bw_vault_t *v, const char *folder_id) {
         }
     }
     return NULL;
+}
+
+/* A page title usually ends with the site's own name after a separator ("Sign in to
+   GitHub · GitHub", "Log In | Reddit", "Sign in - Google Accounts"); the rest of the title
+   is page content and may name any other site ("Reddit - Wikipedia"). So only that last
+   segment is compared, and only by whole words. Titles without a separator are matched
+   only when they are the site name alone or the site name plus a sign-in phrase. */
+static void title_site_segment(const char *window_title, char *seg, size_t cap, bool *had_sep) {
+    char clean[512];
+    snprintf(clean, sizeof(clean), "%s", window_title);
+    size_t len = strlen(clean);
+    const char *suf = " - Ladybird";
+    size_t slen = strlen(suf);
+    if (len > slen && strcmp(clean + len - slen, suf) == 0) clean[len - slen] = '\0';
+    static const char *SEPS[] = { " \xC2\xB7 ", " | ", " - ", " \xE2\x80\x94 ", " \xE2\x80\x93 ", " :: ", NULL };
+    const char *start = clean; /* just past the rightmost separator, if any */
+    for (size_t i = 0; SEPS[i]; i++) {
+        for (const char *p = strstr(clean, SEPS[i]); p; p = strstr(p + 1, SEPS[i])) {
+            const char *after = p + strlen(SEPS[i]);
+            if (after > start) start = after;
+        }
+    }
+    *had_sep = (start != clean);
+    while (*start == ' ') start++;
+    snprintf(seg, cap, "%s", start);
+    size_t sl = strlen(seg);
+    while (sl > 0 && seg[sl - 1] == ' ') seg[--sl] = '\0';
+}
+
+/* seg is word, or (when allow_suffix) word followed by a space and anything. */
+static bool seg_names(const char *seg, const char *word, bool allow_suffix) {
+    size_t wl = strlen(word);
+    if (wl < 3 || strncasecmp(seg, word, wl) != 0) return false;
+    if (seg[wl] == '\0') return true;
+    return allow_suffix && seg[wl] == ' ';
+}
+
+static bool is_sign_in_phrase(const char *s) {
+    static const char *PHRASES[] = { "sign in", "sign-in", "signin", "log in", "log-in", "login",
+                                     "sign up", "account", "accounts", NULL };
+    for (size_t i = 0; PHRASES[i]; i++) if (strcasecmp(s, PHRASES[i]) == 0) return true;
+    return false;
+}
+
+static bool seg_names_site(const char *seg, bool had_sep, const char *word) {
+    if (had_sep) return seg_names(seg, word, true);
+    if (seg_names(seg, word, false)) return true;
+    size_t wl = strlen(word);
+    return seg_names(seg, word, true) && is_sign_in_phrase(seg + wl + 1);
+}
+
+static int title_match_score(const char *title, const bw_cipher_t *c) {
+    if (!title || !title[0] || !c || c->type != BW_CIPHER_LOGIN) return 0;
+    char seg[256];
+    bool had_sep = false;
+    title_site_segment(title, seg, sizeof(seg), &had_sep);
+    if (!seg[0]) return 0;
+    if (c->name && seg_names_site(seg, had_sep, c->name)) return 75;
+    for (size_t u = 0; u < c->uri_count; u++) {
+        parsed_url_t pu;
+        if (!c->uris[u].uri || !parse_url(c->uris[u].uri, &pu)) continue;
+        if (c->uris[u].match_type == BW_URI_MATCH_NEVER) continue;
+        /* Site label = first label of the registrable domain: accounts.google.com -> google */
+        char label[128];
+        snprintf(label, sizeof(label), "%s", base_domain(pu.host));
+        char *dot = strchr(label, '.');
+        if (dot) *dot = '\0';
+        if (seg_names_site(seg, had_sep, label)) return 65;
+    }
+    return 0;
+}
+
+size_t bw_vault_match_title(const bw_vault_t *v, const char *window_title, bw_match_t **out_matches) {
+    *out_matches = NULL;
+    if (!v || !v->unlocked || !window_title || !window_title[0] || v->cipher_count == 0) return 0;
+    bw_match_t *list = calloc(v->cipher_count, sizeof(*list));
+    if (!list) return 0;
+    size_t n = 0;
+    for (size_t i = 0; i < v->cipher_count; i++) {
+        int s = title_match_score(window_title, &v->ciphers[i]);
+        if (s > 0) {
+            list[n].cipher_index = i;
+            list[n].score = s;
+            n++;
+        }
+    }
+    if (n == 0) { free(list); return 0; }
+    if (n > 1) qsort(list, n, sizeof(*list), cmp_matches);
+    *out_matches = list;
+    return n;
 }

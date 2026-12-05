@@ -53,6 +53,12 @@ bool bw_lb_list_tabs(bw_lb_conn_t *c,
 void bw_lb_free_tabs(bw_browser_tab_t *tabs, size_t count);
 
 bool bw_lb_get_active_tab(bw_lb_conn_t *c, bw_browser_tab_t *out_tab);
+/* Which of the DevTools tabs is the one shown in the Ladybird window with this title?
+   Ladybird's DevTools reply does not say which tab is selected, so the window title is
+   the only evidence. Returns the tab index, or -1 when it cannot be told. */
+long bw_lb_pick_tab_for_title(const bw_browser_tab_t *tabs, size_t count,
+                              const char *x11_window_title);
+
 bool bw_lb_find_active_tab_by_title(bw_lb_conn_t *c,
                                     const char *x11_window_title,
                                     bw_browser_tab_t *out_tab);

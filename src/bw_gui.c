@@ -536,27 +536,6 @@ static void fill_bullets(char *out, size_t cap, size_t count) {
     out[off] = '\0';
 }
 
-static int title_match_score(const char *title, const bw_cipher_t *c) {
-    if (!title || !title[0] || !c || c->type != BW_CIPHER_LOGIN) return 0;
-    if (c->name && strlen(c->name) >= 3 && bw_str_contains_ci(title, c->name)) return 75;
-    for (size_t u = 0; u < c->uri_count; u++) {
-        const char *uri = c->uris[u].uri;
-        if (!uri) continue;
-        const char *p = strstr(uri, "://");
-        p = p ? p + 3 : uri;
-        if (strncmp(p, "www.", 4) == 0) p += 4;
-        const char *dot = strchr(p, '.');
-        if (dot && (size_t)(dot - p) >= 3) {
-            char label[64];
-            size_t len = (size_t)(dot - p);
-            if (len >= sizeof(label)) len = sizeof(label) - 1;
-            memcpy(label, p, len);
-            label[len] = '\0';
-            if (bw_str_contains_ci(title, label)) return 65;
-        }
-    }
-    return 0;
-}
 
 static bool cipher_passes_filter(const bw_cipher_t *c, vault_filter_t f) {
     switch (f) {
@@ -600,19 +579,19 @@ static void rebuild_rows(gui_state_t *g, const bw_vault_t *vault) {
         }
         free(m);
     } else if (g->x11_tab_title && g->x11_tab_title[0]) {
-        for (size_t i = 0; i < vault->cipher_count; i++) {
-            int s = title_match_score(g->x11_tab_title, &vault->ciphers[i]);
-            if (s > 0) {
-                if (is_match) is_match[i] = true;
-                g->tab_match_count++;
-                if (g->nav == NAV_TAB) {
-                    rows[n].cipher_idx = i;
-                    rows[n].is_tab_match = true;
-                    rows[n].score = s;
-                    n++;
-                }
+        bw_match_t *m = NULL;
+        size_t mc = bw_vault_match_title(vault, g->x11_tab_title, &m);
+        for (size_t i = 0; i < mc; i++) {
+            if (is_match) is_match[m[i].cipher_index] = true;
+            g->tab_match_count++;
+            if (g->nav == NAV_TAB) {
+                rows[n].cipher_idx = m[i].cipher_index;
+                rows[n].is_tab_match = true;
+                rows[n].score = m[i].score;
+                n++;
             }
         }
+        free(m);
     }
 
     if (g->nav == NAV_VAULT) {
@@ -1938,6 +1917,12 @@ static void refresh_browser_tab(gui_state_t *g, const bw_vault_t *vault,
             }
             free(g->active_tab.id); free(g->active_tab.title); free(g->active_tab.url);
             g->active_tab = nt;
+        } else if (g->active_tab.url) {
+            /* The shown tab can't be told right now (loading, or two tabs share a title):
+               forget the old URL rather than keep showing the previous site's logins. */
+            free(g->active_tab.id); free(g->active_tab.title); free(g->active_tab.url);
+            memset(&g->active_tab, 0, sizeof(g->active_tab));
+            changed = true;
         }
     }
     if (changed) {

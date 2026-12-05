@@ -29,6 +29,12 @@ size_t bw_vault_match_url(const bw_vault_t *v,
                           const char *page_url,
                           bw_match_t **out_matches);
 
+/* Logins for the page shown in a Ladybird window, judged from the window title alone
+   (used only when the tab URL is unknown). */
+size_t bw_vault_match_title(const bw_vault_t *v,
+                            const char *window_title,
+                            bw_match_t **out_matches);
+
 size_t bw_vault_search(const bw_vault_t *v,
                        const char *query,
                        size_t **out_indices);

@@ -4,6 +4,9 @@
 #include "../src/bw_json.h"
 #include "../src/bw_ladybird.h"
 #include "../src/bw_session.h"
+#include "../src/bw_idna.h"
+#include "../src/bw_psl.h"
+#include "psl_vectors.h"
 #include "../src/bw_store.h"
 #include "../src/bw_ttf.h"
 #include "../src/bw_vault.h"
@@ -910,6 +913,93 @@ static void test_site_matching(void) {
           "tab pick: a single tab is the active one");
 }
 
+/* Base-domain matching as the official Bitwarden clients do it: full Public Suffix List
+   (private section included), the script.google.com block, equivalent domains, and the
+   default URI match from the user setting or an organization policy. */
+static void test_official_domain_matching(void) {
+    size_t nv = sizeof(PSL_VECTORS) / sizeof(PSL_VECTORS[0]);
+    size_t bad = 0;
+    for (size_t i = 0; i < nv; i++) {
+        char got[256] = "", want[256] = "";
+        bool ok = PSL_VECTORS[i][0] && bw_psl_registrable_domain(PSL_VECTORS[i][0], got, sizeof(got));
+        bool want_ok = PSL_VECTORS[i][1] && bw_idna_host_to_ascii(PSL_VECTORS[i][1], want, sizeof(want));
+        if (ok != want_ok || (ok && strcmp(got, want) != 0)) {
+            bad++;
+            fprintf(stderr, "  PSL vector %s -> %s (want %s)\n", PSL_VECTORS[i][0] ? PSL_VECTORS[i][0] : "NULL",
+                    ok ? got : "NULL", want_ok ? want : "NULL");
+        }
+    }
+    CHECK(bad == 0, "all official Public Suffix List test vectors pass");
+
+    char out[256];
+    CHECK(bw_idna_host_to_ascii("中国", out, sizeof(out)) && strcmp(out, "xn--fiqs8s") == 0, "punycode: 中国");
+    CHECK(bw_idna_host_to_ascii("Bücher.Example", out, sizeof(out)) && strcmp(out, "xn--bcher-kva.example") == 0,
+          "punycode: Bücher.example (RFC 3492)");
+
+    /* Private-section suffixes are separate sites */
+    CHECK(bw_uri_match_score("https://alice.github.io/login", "https://bob.github.io", BW_URI_MATCH_DEFAULT) == 0,
+          "alice.github.io does not match a bob.github.io login");
+    CHECK(bw_uri_match_score("https://alice.github.io/login", "https://alice.github.io/", BW_URI_MATCH_DEFAULT) > 0,
+          "alice.github.io matches its own login");
+    CHECK(bw_uri_match_score("https://x.blogspot.com/", "https://y.blogspot.com/", BW_URI_MATCH_DEFAULT) == 0,
+          "two blogspot.com blogs are different sites");
+    CHECK(bw_uri_match_score("https://mail.google.com/", "https://accounts.google.com/", BW_URI_MATCH_DEFAULT) > 0,
+          "mail.google.com matches an accounts.google.com login");
+    CHECK(bw_uri_match_score("https://script.google.com/macros/s/x", "https://accounts.google.com/", BW_URI_MATCH_DEFAULT) == 0,
+          "script.google.com is blocked from google.com logins");
+    CHECK(bw_uri_match_score("https://xn--0zwm56d.com/login", "https://测试.com", BW_URI_MATCH_DEFAULT) > 0,
+          "punycode page matches a Unicode login URI");
+    CHECK(bw_uri_match_score("http://router/admin", "http://router/", BW_URI_MATCH_DEFAULT) > 0,
+          "single-label LAN host matches itself");
+
+    /* Equivalent domains and URI-match policy from a sync payload */
+    bw_vault_t v;
+    bw_vault_init(&v);
+    for (int i = 0; i < BW_KEY_LEN; i++) { v.user_key.enc_key[i] = (uint8_t)(i + 1); v.user_key.mac_key[i] = (uint8_t)(200 - i); }
+    v.user_key.has_mac_key = true;
+    v.user_key.valid = true;
+    v.unlocked = true;
+    const char *sync1 =
+        "{\"ciphers\":[],\"folders\":[],"
+        "\"domains\":{\"equivalentDomains\":[[\"example-shop.com\",\"example-shop.co.uk\"]],"
+        "\"globalEquivalentDomains\":[{\"type\":0,\"domains\":[\"google.com\",\"youtube.com\"],\"excluded\":false},"
+        "{\"type\":1,\"domains\":[\"apple.com\",\"icloud.com\"],\"excluded\":true}]},"
+        "\"policies\":[]}";
+    char err[256] = {0};
+    CHECK(bw_vault_load_sync_json(&v, sync1, err, sizeof(err)), "sync with domains loads");
+    CHECK(v.equiv_domain_count == 2, "equivalent domains: own + non-excluded global groups");
+    CHECK(bw_vault_uri_match_score(&v, "https://www.youtube.com/", "https://accounts.google.com", BW_URI_MATCH_DEFAULT) > 0,
+          "global equivalent: youtube.com matches a google.com login");
+    CHECK(bw_vault_uri_match_score(&v, "https://shop.example-shop.co.uk/", "https://example-shop.com", BW_URI_MATCH_DEFAULT) > 0,
+          "account equivalent domains match");
+    CHECK(bw_vault_uri_match_score(&v, "https://www.icloud.com/", "https://apple.com", BW_URI_MATCH_DEFAULT) == 0,
+          "excluded global equivalent group is ignored");
+    CHECK(bw_uri_match_score("https://www.youtube.com/", "https://accounts.google.com", BW_URI_MATCH_DEFAULT) == 0,
+          "without the vault's equivalents youtube.com is not google.com");
+
+    /* User default rule: Host */
+    v.settings.default_uri_match = BW_URI_MATCH_HOST;
+    CHECK(bw_vault_uri_match_score(&v, "https://mail.google.com/", "https://accounts.google.com", BW_URI_MATCH_DEFAULT) == 0,
+          "user default Host: other subdomain does not match");
+    CHECK(bw_vault_uri_match_score(&v, "https://mail.google.com/", "https://accounts.google.com", BW_URI_MATCH_DOMAIN) > 0,
+          "a URI's own rule beats the user default");
+
+    /* Organization policy (type 16) overrides the user default */
+    const char *sync2 =
+        "{\"ciphers\":[],\"folders\":[],\"domains\":null,"
+        "\"policies\":[{\"type\":16,\"enabled\":true,\"data\":{\"uriMatchDetection\":3}}]}";
+    CHECK(bw_vault_load_sync_json(&v, sync2, err, sizeof(err)) && v.policy_uri_match == BW_URI_MATCH_EXACT,
+          "URI match policy read from sync");
+    CHECK(bw_vault_uri_match_score(&v, "https://a.example.test/login", "https://a.example.test/", BW_URI_MATCH_DEFAULT) == 0,
+          "policy Exact applies to URIs without their own rule");
+    const char *sync3 =
+        "{\"ciphers\":[],\"folders\":[],"
+        "\"policies\":[{\"type\":16,\"enabled\":false,\"data\":{\"uriMatchDetection\":3}}]}";
+    CHECK(bw_vault_load_sync_json(&v, sync3, err, sizeof(err)) && v.policy_uri_match == -1 && v.equiv_domain_count == 0,
+          "disabled policy ignored; resync replaces equivalent domains");
+    bw_vault_free(&v);
+}
+
 int main(void) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     test_json();
@@ -920,6 +1010,7 @@ int main(void) {
     test_sqlite_store();
     test_review_fixes();
     test_site_matching();
+    test_official_domain_matching();
     test_api_crud_and_auth();
     test_e2e_real_ladybird_webdriver();
     test_e2e_real_ladybird_devtools();

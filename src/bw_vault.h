@@ -3,6 +3,9 @@
 
 #include "bw_types.h"
 
+/* Bitwarden PolicyType.UriMatchDefaults: an organization sets the default URI match. */
+#define BW_POLICY_URI_MATCH_DEFAULTS 16
+
 #include <stdbool.h>
 #include <stddef.h>
 
@@ -23,7 +26,12 @@ bool bw_vault_load_sync_json(bw_vault_t *v,
                              const char *sync_json,
                              char *err_buf, size_t err_cap);
 
+/* Score (0 = no match) of a login URI for a page, following Bitwarden's URI match rules.
+   bw_uri_match_score treats "default" as Base domain; the vault form also applies the
+   organization policy, the user's default rule and the account's equivalent domains. */
 int bw_uri_match_score(const char *page_url, const char *cipher_uri, int match_type);
+int bw_vault_uri_match_score(const bw_vault_t *v, const char *page_url, const char *cipher_uri,
+                             int match_type);
 
 size_t bw_vault_match_url(const bw_vault_t *v,
                           const char *page_url,

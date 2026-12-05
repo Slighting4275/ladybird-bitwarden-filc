@@ -55,7 +55,15 @@ typedef struct {
 typedef struct {
     int vault_timeout_min;    /* 0 = never, default 15 */
     int clipboard_clear_sec;  /* 0 = never, default 30 */
+    int default_uri_match;    /* bw_uri_match_t used by URIs with no rule; default Domain */
 } bw_settings_t;
+
+/* Sites Bitwarden treats as one for "Base domain" matching (google.com, youtube.com, ...):
+   the account's own equivalent domains plus Bitwarden's global ones, from the sync. */
+typedef struct {
+    char **domains;           /* registrable domains, ASCII lowercase */
+    size_t count;
+} bw_domain_group_t;
 
 typedef struct {
     uint8_t enc_key[BW_KEY_LEN];
@@ -167,6 +175,9 @@ typedef struct {
     size_t folder_count;
     bw_cipher_t *ciphers;
     size_t cipher_count;
+    bw_domain_group_t *equiv_domains;
+    size_t equiv_domain_count;
+    int policy_uri_match;     /* organization "Default URI match detection" policy, -1 = none */
     bool unlocked;
 } bw_vault_t;
 

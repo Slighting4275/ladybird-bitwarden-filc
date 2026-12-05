@@ -58,6 +58,11 @@ static void on_gui_sigterm(int sig) { (void)sig; g_gui_sigterm = 1; }
 #define POPUP_W     404
 #define POPUP_H     560
 
+/* Default URI match options, in the official clients' order. */
+static const int MATCH_OPTS[6] = { BW_URI_MATCH_DOMAIN, BW_URI_MATCH_HOST, BW_URI_MATCH_STARTS_WITH,
+                                   BW_URI_MATCH_EXACT, BW_URI_MATCH_REGEX, BW_URI_MATCH_NEVER };
+static const char *const MATCH_LBL[6] = { "Domain", "Host", "Starts", "Exact", "Regex", "Never" };
+
 typedef struct { int x, y, w, h; } rect_t;
 
 static bool pt_in(int px, int py, rect_t r) {
@@ -396,6 +401,7 @@ typedef struct {
     /* Settings rects */
     rect_t r_set_lock[6];
     rect_t r_set_clip[4];
+    rect_t r_set_match[6];
     rect_t r_set_sync, r_set_lock_now, r_set_logout;
 } gui_state_t;
 
@@ -1540,6 +1546,21 @@ static void draw_popup(bw_x11_surface_t *s, gui_state_t *g, const bw_vault_t *va
             draw_btn(&c, g->r_set_clip[i], CLIP_LBL[i], act ? COL_BTN_PRI : COL_BTN_SEC,
                      act ? COL_BTN_PRI_HOV : COL_BTN_SEC_HOV, g->mouse_x, g->mouse_y, COL_TEXT, act, 11);
         }
+        y += 40;
+
+        bool by_policy = vault->policy_uri_match >= 0;
+        draw_text(&c, true, 12, pad + 2, y,
+                  by_policy ? "Default URI Match (set by organization)" : "Default URI Match Detection",
+                  COL_TEXT_MUTED, cw);
+        y += 18;
+        int cur_match = by_policy ? vault->policy_uri_match : vault->settings.default_uri_match;
+        int mw = (cw - 20) / 6;
+        for (int i = 0; i < 6; i++) {
+            g->r_set_match[i] = (rect_t){ pad + i * (mw + 4), y, mw, 28 };
+            bool act = (cur_match == MATCH_OPTS[i]);
+            draw_btn(&c, g->r_set_match[i], MATCH_LBL[i], act ? COL_BTN_PRI : COL_BTN_SEC,
+                     act ? COL_BTN_PRI_HOV : COL_BTN_SEC_HOV, g->mouse_x, g->mouse_y, COL_TEXT, act, 10);
+        }
         y += 46;
 
         g->r_set_sync     = (rect_t){ pad, y, cw, 34 }; y += 42;
@@ -2017,6 +2038,7 @@ static const rect_t *hovered_rect(const gui_state_t *g, int mx, int my) {
     } else if (g->nav == NAV_SETTINGS) {
         for (int i = 0; i < 6; i++) if (pt_in(mx, my, g->r_set_lock[i])) return &g->r_set_lock[i];
         for (int i = 0; i < 4; i++) if (pt_in(mx, my, g->r_set_clip[i])) return &g->r_set_clip[i];
+        for (int i = 0; i < 6; i++) if (pt_in(mx, my, g->r_set_match[i])) return &g->r_set_match[i];
         if (pt_in(mx, my, g->r_set_sync)) return &g->r_set_sync;
         if (pt_in(mx, my, g->r_set_lock_now)) return &g->r_set_lock_now;
         if (pt_in(mx, my, g->r_set_logout)) return &g->r_set_logout;
@@ -2667,6 +2689,17 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                             vault->settings.clipboard_clear_sec = CLIP_SECS[i];
                             bw_session_persist(vault, NULL, opts->db_path, NULL, 0);
                             set_status(&g, "Updated clipboard auto-clear timeout.", false, true);
+                        }
+                    }
+                    for (int i = 0; i < 6; i++) {
+                        if (!pt_in(mx, my, g.r_set_match[i])) continue;
+                        if (vault->policy_uri_match >= 0) {
+                            set_status(&g, "Your organization's policy sets the default URI match.", true, false);
+                        } else {
+                            vault->settings.default_uri_match = MATCH_OPTS[i];
+                            bw_session_persist(vault, NULL, opts->db_path, NULL, 0);
+                            rebuild_rows(&g, vault);
+                            set_status(&g, "Updated default URI match detection.", false, true);
                         }
                     }
                     if (pt_in(mx, my, g.r_set_sync)) gui_sync_vault(&g, vault, opts->db_path);

@@ -522,7 +522,7 @@ bool bw_api_sync(const char *server_url,
     char api_base[512], id_base[512];
     bw_api_resolve_urls(server_url, api_base, sizeof(api_base), id_base, sizeof(id_base));
     char url[600];
-    snprintf(url, sizeof(url), "%s/sync?excludeDomains=true", api_base);
+    snprintf(url, sizeof(url), "%s/sync?excludeDomains=false", api_base);
 
     bw_http_resp_t resp;
     bool ok = http_request("GET", url, NULL, access_token, NULL, NULL, &resp);

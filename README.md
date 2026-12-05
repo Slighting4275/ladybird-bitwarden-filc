@@ -30,11 +30,31 @@ All cryptographic operations run under Fil-C's memory-safe InvisiCaps + concurre
 ```sh
 filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
   src/bw_json.c src/bw_crypto.c src/bw_api.c src/bw_store.c \
-  src/bw_vault.c src/bw_session.c src/bw_ladybird.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c src/bw_tui.c src/main.c \
+  src/bw_vault.c src/bw_idna.c src/bw_psl.c src/bw_psl_data.c src/bw_session.c src/bw_ladybird.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c src/bw_tui.c src/main.c \
   -o ladybird-bw -lcurl -lcrypto -lssl -lsqlite3 -lncurses -lm -lpthread
 
 filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
   src/ladybird_launcher.c -o ladybird-launcher
+```
+
+## Site Matching (Same Rules as the Official Bitwarden Clients)
+
+Logins are matched to the page with Bitwarden's URI match rules (Base domain, Host, Starts With, Exact, Regex, Never), following `bitwarden/clients`:
+
+- **Base domain** uses the full Mozilla Public Suffix List, private section included, so `alice.github.io` and `bob.github.io` are different sites (`src/bw_psl.c`).
+- `script.google.com` never matches `google.com` logins.
+- Hostnames are compared in ASCII ("punycode") form (`src/bw_idna.c`), so `测试.com` matches `xn--0zwm56d.com`.
+- **Equivalent domains** (yours and Bitwarden's global list, e.g. google.com = youtube.com) come from the vault sync.
+- **Default URI match** for URIs with no rule of their own: Settings → *Default URI Match Detection*, unless your organization's policy sets it.
+
+Exact page URLs need Ladybird's DevTools server, which `ladybird-launcher` turns on (`--devtools=6000`). Without it, matching falls back to the window title and lists only logins whose site name is the title's site-name part.
+
+### Updating the Public Suffix List (pure `filcc` C23)
+
+```sh
+curl -sSfL -o public_suffix_list.dat https://publicsuffix.org/list/public_suffix_list.dat
+filcc -std=c23 -O2 -Wall -Wextra -Werror tools/gen_psl.c src/bw_idna.c -o gen_psl
+./gen_psl public_suffix_list.dat > src/bw_psl_data.c
 ```
 
 ## Auto-Start With Ladybird & Auto-Stop On Exit
@@ -49,7 +69,7 @@ filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -We
 ```sh
 filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
   src/bw_json.c src/bw_crypto.c src/bw_api.c src/bw_store.c \
-  src/bw_vault.c src/bw_session.c src/bw_ladybird.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c tests/test_all.c \
+  src/bw_vault.c src/bw_idna.c src/bw_psl.c src/bw_psl_data.c src/bw_session.c src/bw_ladybird.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c tests/test_all.c \
   -o test_all -lcurl -lcrypto -lssl -lsqlite3 -lm -lpthread && ./test_all
 ```
 

@@ -1,6 +1,8 @@
 #include "bw_vault.h"
 #include "bw_crypto.h"
 #include "bw_json.h"
+#include "bw_idna.h"
+#include "bw_psl.h"
 
 #include <ctype.h>
 #include <regex.h>
@@ -13,6 +15,8 @@ void bw_vault_init(bw_vault_t *v) {
     memset(v, 0, sizeof(*v));
     v->settings.vault_timeout_min = 15;
     v->settings.clipboard_clear_sec = 30;
+    v->settings.default_uri_match = BW_URI_MATCH_DOMAIN;
+    v->policy_uri_match = -1;
 }
 
 static void free_cipher(bw_cipher_t *c) {
@@ -86,6 +90,65 @@ static void free_vault_collections(bw_vault_t *v) {
     free(v->ciphers);
     v->ciphers = NULL;
     v->cipher_count = 0;
+
+    for (size_t i = 0; i < v->equiv_domain_count; i++) {
+        for (size_t j = 0; j < v->equiv_domains[i].count; j++) free(v->equiv_domains[i].domains[j]);
+        free(v->equiv_domains[i].domains);
+    }
+    free(v->equiv_domains);
+    v->equiv_domains = NULL;
+    v->equiv_domain_count = 0;
+    v->policy_uri_match = -1;
+}
+
+/* One equivalent-domains group from a JSON array of domain strings. */
+static void add_domain_group(bw_vault_t *v, const bw_json_val_t *arr) {
+    size_t n = bw_json_arr_len(arr);
+    if (n < 2) return; /* a group of one changes nothing */
+    char **doms = calloc(n, sizeof(*doms));
+    if (!doms) return;
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        const char *d = bw_json_as_str(bw_json_arr_get(arr, i));
+        char ascii[256];
+        if (d && d[0] && bw_idna_host_to_ascii(d, ascii, sizeof(ascii))) doms[k++] = bw_strdup(ascii);
+    }
+    bw_domain_group_t *ng = realloc(v->equiv_domains, (v->equiv_domain_count + 1) * sizeof(*ng));
+    if (!ng || k < 2) {
+        for (size_t i = 0; i < k; i++) free(doms[i]);
+        free(doms);
+        if (ng) v->equiv_domains = ng;
+        return;
+    }
+    v->equiv_domains = ng;
+    v->equiv_domains[v->equiv_domain_count].domains = doms;
+    v->equiv_domains[v->equiv_domain_count].count = k;
+    v->equiv_domain_count++;
+}
+
+/* Sync "domains" (equivalent domains) and "policies" (default URI match policy, type 16),
+   as the official clients read them. */
+static void load_domain_settings(bw_vault_t *v, const bw_json_val_t *root) {
+    const bw_json_val_t *domains = bw_json_obj_get_ci(root, "domains");
+    if (domains && domains->type == BW_JSON_OBJECT) {
+        const bw_json_val_t *eq = bw_json_obj_get_ci(domains, "equivalentDomains");
+        for (size_t i = 0; i < bw_json_arr_len(eq); i++) add_domain_group(v, bw_json_arr_get(eq, i));
+        const bw_json_val_t *glob = bw_json_obj_get_ci(domains, "globalEquivalentDomains");
+        for (size_t i = 0; i < bw_json_arr_len(glob); i++) {
+            const bw_json_val_t *g = bw_json_arr_get(glob, i);
+            if (bw_json_as_bool(bw_json_obj_get_ci(g, "excluded"), false)) continue;
+            add_domain_group(v, bw_json_obj_get_ci(g, "domains"));
+        }
+    }
+    const bw_json_val_t *policies = bw_json_obj_get_ci(root, "policies");
+    for (size_t i = 0; i < bw_json_arr_len(policies); i++) {
+        const bw_json_val_t *pol = bw_json_arr_get(policies, i);
+        if (bw_json_as_i64(bw_json_obj_get_ci(pol, "type"), -1) != BW_POLICY_URI_MATCH_DEFAULTS) continue;
+        if (!bw_json_as_bool(bw_json_obj_get_ci(pol, "enabled"), false)) continue;
+        const bw_json_val_t *data = bw_json_obj_get_ci(pol, "data");
+        int64_t m = bw_json_as_i64(bw_json_obj_get_ci(data, "uriMatchDetection"), -1);
+        if (m >= BW_URI_MATCH_DOMAIN && m <= BW_URI_MATCH_NEVER) v->policy_uri_match = (int)m;
+    }
 }
 
 void bw_vault_lock(bw_vault_t *v) {
@@ -148,6 +211,8 @@ bool bw_vault_load_sync_json(bw_vault_t *v,
 
     /* Clear old decrypted items, keeping user_key and private_key_der */
     free_vault_collections(v);
+
+    load_domain_settings(v, root);
 
     /* Profile: private key & organization keys */
     const bw_json_val_t *profile = bw_json_obj_get_ci(root, "profile");
@@ -455,41 +520,7 @@ static bool parse_url(const char *raw, parsed_url_t *out) {
     return true;
 }
 
-static bool is_ip_host(const char *host) {
-    if (!host || !host[0]) return false;
-    if (host[0] == '[') return true;
-    for (const char *p = host; *p; p++) {
-        if (!isdigit((unsigned char)*p) && *p != '.') return false;
-    }
-    return true;
-}
 
-static const char *base_domain(const char *host) {
-    if (!host || !host[0]) return "";
-    if (is_ip_host(host) || strcmp(host, "localhost") == 0) return host;
-    const char *last_dot = strrchr(host, '.');
-    if (!last_dot) return host;
-    const char *prev_dot = NULL;
-    for (const char *p = last_dot - 1; p >= host; p--) {
-        if (*p == '.') { prev_dot = p; break; }
-    }
-    if (!prev_dot) return host;
-
-    /* Common two-part public suffixes like .co.uk, .com.au, .org.uk */
-    static const char *MULTI_TLDS[] = {
-        ".co.uk", ".org.uk", ".ac.uk", ".gov.uk",
-        ".com.au", ".net.au", ".org.au", ".co.jp", ".co.nz", ".com.br", NULL
-    };
-    for (size_t i = 0; MULTI_TLDS[i]; i++) {
-        if (strcmp(prev_dot, MULTI_TLDS[i]) == 0) {
-            for (const char *p = prev_dot - 1; p >= host; p--) {
-                if (*p == '.') return p + 1;
-            }
-            return host;
-        }
-    }
-    return prev_dot + 1;
-}
 
 static void effective_port(const parsed_url_t *u, char out[16]) {
     if (u->port[0]) {
@@ -503,10 +534,57 @@ static void effective_port(const parsed_url_t *u, char out[16]) {
     }
 }
 
-int bw_uri_match_score(const char *page_url, const char *cipher_uri, int match_type) {
+/* Hosts that share a registrable domain with a well-known site but serve other people's
+   content, so a login for the domain must not match them (official DomainMatchBlacklist). */
+static bool domain_match_blocked(const char *cipher_domain, const char *page_host) {
+    static const struct { const char *domain, *host; } BLOCKED[] = {
+        { "google.com", "script.google.com" },
+    };
+    for (size_t i = 0; i < sizeof(BLOCKED) / sizeof(BLOCKED[0]); i++) {
+        if (strcmp(cipher_domain, BLOCKED[i].domain) == 0 && strcmp(page_host, BLOCKED[i].host) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* True when the vault lists a and b as equivalent domains. */
+static bool domains_equivalent(const bw_vault_t *v, const char *a, const char *b) {
+    if (!v) return false;
+    for (size_t g = 0; g < v->equiv_domain_count; g++) {
+        bool has_a = false, has_b = false;
+        for (size_t i = 0; i < v->equiv_domains[g].count; i++) {
+            const char *d = v->equiv_domains[g].domains[i];
+            if (strcmp(d, a) == 0) has_a = true;
+            if (strcmp(d, b) == 0) has_b = true;
+        }
+        if (has_a && has_b) return true;
+    }
+    return false;
+}
+
+/* The rule a URI uses: its own, else the organization policy, else the user's default. */
+static int effective_match_type(const bw_vault_t *v, int match_type) {
+    if (match_type != BW_URI_MATCH_DEFAULT) return match_type;
+    if (v && v->policy_uri_match >= BW_URI_MATCH_DOMAIN) return v->policy_uri_match;
+    if (v && v->settings.default_uri_match >= BW_URI_MATCH_DOMAIN &&
+        v->settings.default_uri_match <= BW_URI_MATCH_NEVER)
+        return v->settings.default_uri_match;
+    return BW_URI_MATCH_DOMAIN;
+}
+
+/* Hosts in comparable form: ASCII ("xn--"), lowercase, no trailing dot. */
+static void normalize_host(char host[256]) {
+    size_t n = strlen(host);
+    while (n > 0 && host[n - 1] == '.') host[--n] = '\0';
+    char ascii[256];
+    if (bw_idna_host_to_ascii(host, ascii, sizeof(ascii))) memcpy(host, ascii, strlen(ascii) + 1);
+}
+
+static int uri_match_score_in(const bw_vault_t *v, const char *page_url, const char *cipher_uri,
+                              int match_type) {
     if (!page_url || !page_url[0] || !cipher_uri || !cipher_uri[0]) return 0;
+    match_type = effective_match_type(v, match_type);
     if (match_type == BW_URI_MATCH_NEVER) return 0;
-    if (match_type == BW_URI_MATCH_DEFAULT) match_type = BW_URI_MATCH_DOMAIN;
 
     if (match_type == BW_URI_MATCH_EXACT) {
         return strcmp(page_url, cipher_uri) == 0 ? 100 : 0;
@@ -525,6 +603,8 @@ int bw_uri_match_score(const char *page_url, const char *cipher_uri, int match_t
 
     parsed_url_t pu, cu;
     if (!parse_url(page_url, &pu) || !parse_url(cipher_uri, &cu)) return 0;
+    normalize_host(pu.host);
+    normalize_host(cu.host);
 
     if (match_type == BW_URI_MATCH_HOST) {
         char pp[16], cp[16];
@@ -536,7 +616,8 @@ int bw_uri_match_score(const char *page_url, const char *cipher_uri, int match_t
         return 0;
     }
 
-    /* Default: BW_URI_MATCH_DOMAIN */
+    /* Base domain. The very same host is always the same site (this also covers hosts
+       with no registrable domain, like "router" on a LAN). */
     if (strcmp(pu.host, cu.host) == 0) {
         char pp[16], cp[16];
         effective_port(&pu, pp);
@@ -545,12 +626,24 @@ int bw_uri_match_score(const char *page_url, const char *cipher_uri, int match_t
         if (strcmp(pp, cp) == 0) return 85;
         return 75;
     }
-    const char *pbd = base_domain(pu.host);
-    const char *cbd = base_domain(cu.host);
-    if (pbd[0] && strcmp(pbd, cbd) == 0) {
-        return 60;
-    }
+    /* Otherwise compare registrable domains from the Public Suffix List, so
+       "alice.github.io" and "bob.github.io" are different sites. */
+    char pd[256], cd[256];
+    if (!bw_psl_registrable_domain(cu.host, cd, sizeof(cd))) return 0;
+    if (!bw_psl_registrable_domain(pu.host, pd, sizeof(pd))) return 0;
+    if (domain_match_blocked(cd, pu.host)) return 0;
+    if (strcmp(pd, cd) == 0) return 60;
+    if (domains_equivalent(v, pd, cd)) return 55;
     return 0;
+}
+
+int bw_uri_match_score(const char *page_url, const char *cipher_uri, int match_type) {
+    return uri_match_score_in(NULL, page_url, cipher_uri, match_type);
+}
+
+int bw_vault_uri_match_score(const bw_vault_t *v, const char *page_url, const char *cipher_uri,
+                             int match_type) {
+    return uri_match_score_in(v, page_url, cipher_uri, match_type);
 }
 
 static int cmp_matches(const void *a, const void *b) {
@@ -574,7 +667,7 @@ size_t bw_vault_match_url(const bw_vault_t *v,
         if (c->type != BW_CIPHER_LOGIN) continue;
         int best = 0;
         for (size_t u = 0; u < c->uri_count; u++) {
-            int s = bw_uri_match_score(page_url, c->uris[u].uri, c->uris[u].match_type);
+            int s = uri_match_score_in(v, page_url, c->uris[u].uri, c->uris[u].match_type);
             if (s > best) best = s;
         }
         if (best > 0) {
@@ -708,8 +801,9 @@ static int title_match_score(const char *title, const bw_cipher_t *c) {
         if (!c->uris[u].uri || !parse_url(c->uris[u].uri, &pu)) continue;
         if (c->uris[u].match_type == BW_URI_MATCH_NEVER) continue;
         /* Site label = first label of the registrable domain: accounts.google.com -> google */
-        char label[128];
-        snprintf(label, sizeof(label), "%s", base_domain(pu.host));
+        char label[256];
+        if (!bw_psl_registrable_domain(pu.host, label, sizeof(label)))
+            snprintf(label, sizeof(label), "%s", pu.host);
         char *dot = strchr(label, '.');
         if (dot) *dot = '\0';
         if (seg_names_site(seg, had_sep, label)) return 65;

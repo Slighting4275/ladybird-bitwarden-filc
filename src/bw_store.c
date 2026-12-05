@@ -145,6 +145,8 @@ bool bw_store_save(const char *db_path,
     ok = ok && kv_put(db, "vault_timeout_min", num_buf);
     snprintf(num_buf, sizeof(num_buf), "%d", acct->settings.clipboard_clear_sec);
     ok = ok && kv_put(db, "clipboard_clear_sec", num_buf);
+    snprintf(num_buf, sizeof(num_buf), "%d", acct->settings.default_uri_match);
+    ok = ok && kv_put(db, "default_uri_match", num_buf);
 
     if (ok) {
         ok = sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL) == SQLITE_OK;
@@ -199,6 +201,12 @@ bool bw_store_load(const char *db_path,
     free(s);
     s = kv_get(db, "clipboard_clear_sec");
     out_acct->settings.clipboard_clear_sec = s ? atoi(s) : 30;
+    free(s);
+    s = kv_get(db, "default_uri_match");
+    out_acct->settings.default_uri_match = s ? atoi(s) : BW_URI_MATCH_DOMAIN;
+    if (out_acct->settings.default_uri_match < BW_URI_MATCH_DOMAIN ||
+        out_acct->settings.default_uri_match > BW_URI_MATCH_NEVER)
+        out_acct->settings.default_uri_match = BW_URI_MATCH_DOMAIN;
     free(s);
 
     sqlite3_close(db);

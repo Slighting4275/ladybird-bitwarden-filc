@@ -65,4 +65,33 @@ unsigned bw_gui_timers_tick(time_t now, time_t last_activity,
                             bool vault_unlocked, int vault_timeout_min,
                             time_t *clip_expire_at);
 
+/* Detail-pane field projection & pagination. */
+#define DETAIL_KV_MAX 64
+
+typedef struct {
+    const char *label;
+    const char *value;
+    bool secret;
+} detail_kv_t;
+
+size_t bw_gui_collect_identity_fields(const bw_cipher_t *sel, detail_kv_t out[18]);
+size_t bw_gui_collect_extra_fields(const bw_cipher_t *sel, detail_kv_t *out, size_t cap);
+size_t bw_gui_detail_page_count(size_t field_count, size_t per_page);
+
+/* Embedded toolbar shield & anchored dropdown popup layout geometry. */
+typedef struct {
+    int shield_x;
+    int shield_y;
+    int popup_x;
+    int popup_y;
+    int popup_h;
+} bw_gui_embedded_geom_t;
+
+bw_gui_embedded_geom_t bw_gui_compute_embedded_geometry(int lb_w, int lb_h, int chrome_h,
+                                                        int shield_size, int popup_w, int popup_h);
+
+/* Two-click delete confirmation state machine: first click arms and returns false,
+   second click on the same cipher index disarms and returns true. */
+bool bw_gui_confirm_delete_click(bool *confirm_del, size_t *confirm_idx, size_t clicked_idx);
+
 #endif

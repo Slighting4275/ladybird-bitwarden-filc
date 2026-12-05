@@ -27,6 +27,10 @@ bool bw_atspi_discover_bus_address(char *out, size_t cap);
 /* address: a D-Bus address such as the X root window's AT_SPI_BUS property
    ("unix:path=/run/user/1000/at-spi/bus_0,guid=..."). NULL on failure. */
 bw_atspi_t *bw_atspi_connect(const char *address, char *err, size_t err_cap);
+
+/* Connected-fd seam: takes ownership of an already-connected AF_UNIX socket fd,
+   runs the SASL EXTERNAL + D-Bus Hello handshake, and returns a live handle. */
+bw_atspi_t *bw_atspi_connect_fd(int fd, char *err, size_t err_cap);
 void bw_atspi_close(bw_atspi_t *a);
 
 /* The URL in the address bar of the visible tab of the Ladybird window whose title is

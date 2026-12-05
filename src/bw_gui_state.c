@@ -182,3 +182,94 @@ unsigned bw_gui_timers_tick(time_t now, time_t last_activity,
     }
     return flags;
 }
+
+size_t bw_gui_collect_identity_fields(const bw_cipher_t *sel, detail_kv_t out[18]) {
+    if (!sel || !out) return 0;
+    const struct { const char *lbl; const char *val; bool sec; } all[18] = {
+        { "Title",    sel->id_title,    false },
+        { "First",    sel->id_first,    false },
+        { "Middle",   sel->id_middle,   false },
+        { "Last",     sel->id_last,     false },
+        { "Company",  sel->id_company,  false },
+        { "Username", sel->id_username, false },
+        { "Email",    sel->id_email,    false },
+        { "Phone",    sel->id_phone,    false },
+        { "Address",  sel->id_address1, false },
+        { "Addr 2",   sel->id_address2, false },
+        { "Addr 3",   sel->id_address3, false },
+        { "City",     sel->id_city,     false },
+        { "State",    sel->id_state,    false },
+        { "Postal",   sel->id_postal,   false },
+        { "Country",  sel->id_country,  false },
+        { "SSN",      sel->id_ssn,      true  },
+        { "Passport", sel->id_passport, true  },
+        { "License",  sel->id_license,  true  },
+    };
+    size_t n = 0;
+    for (size_t i = 0; i < 18; i++) {
+        if (all[i].val && all[i].val[0]) {
+            out[n].label = all[i].lbl;
+            out[n].value = all[i].val;
+            out[n].secret = all[i].sec;
+            n++;
+        }
+    }
+    return n;
+}
+
+size_t bw_gui_collect_extra_fields(const bw_cipher_t *sel, detail_kv_t *out, size_t cap) {
+    if (!sel || !out || cap == 0) return 0;
+    size_t n = 0;
+    for (size_t i = 0; i < sel->field_count && n < cap; i++) {
+        const bw_custom_field_t *f = &sel->fields[i];
+        if (f->type == BW_FIELD_LINKED || !f->value || !f->value[0]) continue;
+        out[n].label = (f->name && f->name[0]) ? f->name : "Field";
+        out[n].value = f->value;
+        out[n].secret = (f->type == BW_FIELD_HIDDEN);
+        n++;
+    }
+    if (sel->notes && sel->notes[0] && n < cap) {
+        out[n].label = "Notes";
+        out[n].value = sel->notes;
+        out[n].secret = false;
+        n++;
+    }
+    return n;
+}
+
+size_t bw_gui_detail_page_count(size_t field_count, size_t per_page) {
+    if (per_page == 0 || field_count == 0) return 1;
+    return (field_count + per_page - 1) / per_page;
+}
+
+bw_gui_embedded_geom_t bw_gui_compute_embedded_geometry(int lb_w, int lb_h, int chrome_h,
+                                                        int shield_size, int popup_w, int popup_h) {
+    bw_gui_embedded_geom_t gm;
+    if (chrome_h >= 108) {
+        gm.shield_x = lb_w - shield_size - 10;
+        gm.shield_y = chrome_h - shield_size - 5;
+        gm.popup_y = chrome_h + 1;
+    } else {
+        gm.shield_x = lb_w - 134;
+        gm.shield_y = 5;
+        gm.popup_y = (chrome_h > 40 ? chrome_h : 78) + 1;
+    }
+    if (gm.shield_x < 8) gm.shield_x = 8;
+    gm.popup_x = lb_w - popup_w - 10;
+    if (gm.popup_x < 8) gm.popup_x = 8;
+    gm.popup_h = popup_h;
+    if (lb_h - gm.popup_y - 12 < gm.popup_h) gm.popup_h = lb_h - gm.popup_y - 12;
+    if (gm.popup_h < 360) gm.popup_h = 360;
+    return gm;
+}
+
+bool bw_gui_confirm_delete_click(bool *confirm_del, size_t *confirm_idx, size_t clicked_idx) {
+    if (!confirm_del || !confirm_idx) return false;
+    if (!*confirm_del || *confirm_idx != clicked_idx) {
+        *confirm_del = true;
+        *confirm_idx = clicked_idx;
+        return false;
+    }
+    *confirm_del = false;
+    return true;
+}

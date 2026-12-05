@@ -13,6 +13,16 @@ typedef enum {
     BW_LB_DEVTOOLS = 2
 } bw_lb_mode_t;
 
+/* Optional WebDriver HTTP transport seam for in-memory testing.
+   When set on bw_lb_conn_t, wd_request delegates to this callback instead of libcurl.
+   Returns HTTP status (200..299 on success) and heap-allocated JSON body in *out_body. */
+typedef bool (*bw_lb_wd_transport_fn)(void *ctx,
+                                      const char *method,
+                                      const char *path,
+                                      const char *json_body,
+                                      long *out_status,
+                                      char **out_body);
+
 typedef struct {
     bw_lb_mode_t mode;
     char host[128];
@@ -22,6 +32,8 @@ typedef struct {
     char *session_id;
     int devtools_fd;
     char last_error[256];
+    bw_lb_wd_transport_fn wd_transport;
+    void *wd_transport_ctx;
 } bw_lb_conn_t;
 
 void bw_lb_init(bw_lb_conn_t *c);
@@ -75,11 +87,16 @@ bool bw_lb_autofill(bw_lb_conn_t *c,
                     const char *totp_code,
                     int *out_filled_count);
 
+/* TOTP-aware cipher autofill: generates and wipes any TOTP code internally, autofills
+   the active page, and writes a user-facing status/error message into msg_buf. */
+bool bw_lb_autofill_cipher(bw_lb_conn_t *c,
+                           const bw_cipher_t *cipher,
+                           char *msg_buf,
+                           size_t msg_cap);
+
 bool bw_lb_get_element_property(bw_lb_conn_t *c,
                                 const char *elem_id,
                                 const char *prop_name,
                                 char **out_val);
-
-bool bw_clipboard_copy(const char *text);
 
 #endif

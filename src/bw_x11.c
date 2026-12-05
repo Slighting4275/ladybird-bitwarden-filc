@@ -540,16 +540,16 @@ static uint8_t *get_property_raw(bw_x11_conn_t *c, uint32_t win_id, uint32_t pro
     return out;
 }
 
-bw_x11_conn_t *bw_x11_connect(char *err_buf, size_t err_cap) {
-    int disp_num = 0;
-    int fd = connect_x11_socket(getenv("DISPLAY"), &disp_num, err_buf, err_cap);
+bw_x11_conn_t *bw_x11_connect_fd(int fd, int disp_num, bool use_xauth, char *err_buf, size_t err_cap) {
     if (fd < 0) return NULL;
 
     char auth_name[64] = {0};
     uint8_t auth_data[128] = {0};
     uint16_t auth_nlen = 0, auth_dlen = 0;
-    load_xauth(disp_num, auth_name, sizeof(auth_name), &auth_nlen,
-               auth_data, sizeof(auth_data), &auth_dlen);
+    if (use_xauth) {
+        load_xauth(disp_num, auth_name, sizeof(auth_name), &auth_nlen,
+                   auth_data, sizeof(auth_data), &auth_dlen);
+    }
 
     size_t npad = pad4(auth_nlen);
     size_t dpad = pad4(auth_dlen);
@@ -629,6 +629,13 @@ bw_x11_conn_t *bw_x11_connect(char *err_buf, size_t err_cap) {
     query_xtest(c);
     fetch_keyboard_mapping(c);
     return c;
+}
+
+bw_x11_conn_t *bw_x11_connect(char *err_buf, size_t err_cap) {
+    int disp_num = 0;
+    int fd = connect_x11_socket(getenv("DISPLAY"), &disp_num, err_buf, err_cap);
+    if (fd < 0) return NULL;
+    return bw_x11_connect_fd(fd, disp_num, true, err_buf, err_cap);
 }
 
 void bw_x11_disconnect(bw_x11_conn_t *c) {

@@ -521,68 +521,6 @@ static void rebuild_rows(gui_state_t *g, const bw_vault_t *vault) {
 }
 
 
-typedef struct {
-    const char *label;
-    const char *value;
-    bool secret;
-} detail_kv_t;
-
-static size_t collect_identity_fields(const bw_cipher_t *sel, detail_kv_t out[18]) {
-    const struct { const char *lbl; const char *val; bool sec; } all[18] = {
-        { "Title",    sel->id_title,    false },
-        { "First",    sel->id_first,    false },
-        { "Middle",   sel->id_middle,   false },
-        { "Last",     sel->id_last,     false },
-        { "Company",  sel->id_company,  false },
-        { "Username", sel->id_username, false },
-        { "Email",    sel->id_email,    false },
-        { "Phone",    sel->id_phone,    false },
-        { "Address",  sel->id_address1, false },
-        { "Addr 2",   sel->id_address2, false },
-        { "Addr 3",   sel->id_address3, false },
-        { "City",     sel->id_city,     false },
-        { "State",    sel->id_state,    false },
-        { "Postal",   sel->id_postal,   false },
-        { "Country",  sel->id_country,  false },
-        { "SSN",      sel->id_ssn,      true  },
-        { "Passport", sel->id_passport, true  },
-        { "License",  sel->id_license,  true  },
-    };
-    size_t n = 0;
-    for (size_t i = 0; i < 18; i++) {
-        if (all[i].val && all[i].val[0]) {
-            out[n].label = all[i].lbl;
-            out[n].value = all[i].val;
-            out[n].secret = all[i].sec;
-            n++;
-        }
-    }
-    return n;
-}
-
-#define DETAIL_KV_MAX 64
-
-/* Custom fields then notes, the extras every cipher type can carry. Linked fields point at
-   another field rather than holding a value, so they are skipped. */
-static size_t collect_extra_fields(const bw_cipher_t *sel, detail_kv_t *out, size_t cap) {
-    size_t n = 0;
-    for (size_t i = 0; i < sel->field_count && n < cap; i++) {
-        const bw_custom_field_t *f = &sel->fields[i];
-        if (f->type == BW_FIELD_LINKED || !f->value || !f->value[0]) continue;
-        out[n].label = (f->name && f->name[0]) ? f->name : "Field";
-        out[n].value = f->value;
-        out[n].secret = (f->type == BW_FIELD_HIDDEN);
-        n++;
-    }
-    if (sel->notes && sel->notes[0] && n < cap) {
-        out[n].label = "Notes";
-        out[n].value = sel->notes;
-        out[n].secret = false;
-        n++;
-    }
-    return n;
-}
-
 static size_t wrap_utf8_lines(const char *text, canvas_t *c, int px_size, int max_w,
                               size_t *starts, size_t *lens, size_t max_lines) {
     if (!text || !text[0] || max_lines == 0) return 0;
@@ -1225,7 +1163,7 @@ static void draw_popup(bw_x11_surface_t *s, gui_state_t *g, const bw_vault_t *va
 
                 /* Custom fields + notes, one per page; click the line to copy it. */
                 detail_kv_t extras[DETAIL_KV_MAX];
-                size_t exn = collect_extra_fields(sel, extras, DETAIL_KV_MAX);
+                size_t exn = bw_gui_collect_extra_fields(sel, extras, DETAIL_KV_MAX);
                 if (exn > 0) {
                     g->detail_page_count = exn;
                     if (g->detail_page >= exn) g->detail_page = 0;
@@ -1265,8 +1203,8 @@ static void draw_popup(bw_x11_surface_t *s, gui_state_t *g, const bw_vault_t *va
                 draw_btn(&c, g->r_btn_d_act[3], "Copy Name", COL_BTN_SEC, COL_BTN_SEC_HOV, g->mouse_x, g->mouse_y, COL_TEXT, false, 11);
             } else if (sel->type == BW_CIPHER_IDENTITY) {
                 detail_kv_t kvs[DETAIL_KV_MAX];
-                size_t kvn = collect_identity_fields(sel, kvs);
-                kvn += collect_extra_fields(sel, kvs + kvn, DETAIL_KV_MAX - kvn);
+                size_t kvn = bw_gui_collect_identity_fields(sel, kvs);
+                kvn += bw_gui_collect_extra_fields(sel, kvs + kvn, DETAIL_KV_MAX - kvn);
                 size_t pages = kvn > 0 ? (kvn + 3) / 4 : 1;
                 g->detail_page_count = pages;
                 if (g->detail_page >= pages) g->detail_page = 0;
@@ -1727,19 +1665,9 @@ static void do_autofill_selected(gui_state_t *g, const bw_vault_t *vault,
     if (sel->type != BW_CIPHER_LOGIN) return;
 
     if (lb && lb->mode == BW_LB_WEBDRIVER) {
-        char code[16] = {0};
-        if (sel->totp && sel->totp[0]) {
-            bw_totp_generate(sel->totp, time(NULL), code, sizeof(code), NULL, NULL);
-        }
-        int filled = 0;
-        if (bw_lb_autofill(lb, sel->username, sel->password, code[0] ? code : NULL, &filled)) {
-            char msg[160];
-            snprintf(msg, sizeof(msg), "Autofilled %d field(s) for '%s'.", filled, sel->name);
-            set_status(g, msg, false, true);
-        } else {
-            set_status(g, lb->last_error, true, false);
-        }
-        bw_memzero(code, sizeof(code));
+        char msg[160] = {0};
+        bool ok = bw_lb_autofill_cipher(lb, sel, msg, sizeof(msg));
+        set_status(g, msg, !ok, ok);
         return;
     }
 
@@ -1786,35 +1714,15 @@ static void refresh_browser_tab(gui_state_t *g, const bw_vault_t *vault,
     }
 }
 
-static void compute_embedded_geometry(const gui_state_t *g,
-                                      int *sx, int *sy,
-                                      int *px, int *py, int *ph) {
-    if (g->chrome_h >= 108) {
-        *sx = g->lb_w - SHIELD_SIZE - 10;
-        *sy = g->chrome_h - SHIELD_SIZE - 5;
-        *py = g->chrome_h + 1;
-    } else {
-        *sx = g->lb_w - 134;
-        *sy = 5;
-        *py = (g->chrome_h > 40 ? g->chrome_h : 78) + 1;
-    }
-    if (*sx < 8) *sx = 8;
-    *px = g->lb_w - POPUP_W - 10;
-    if (*px < 8) *px = 8;
-    *ph = POPUP_H;
-    if (g->lb_h - *py - 12 < *ph) *ph = g->lb_h - *py - 12;
-    if (*ph < 360) *ph = 360;
-}
-
 static void position_embedded_surfaces(const gui_state_t *g, bw_x11_surface_t *shield, bw_x11_surface_t *popup) {
-    int sx, sy, px, py, ph;
-    compute_embedded_geometry(g, &sx, &sy, &px, &py, &ph);
+    bw_gui_embedded_geom_t gm = bw_gui_compute_embedded_geometry(
+        g->lb_w, g->lb_h, g->chrome_h, SHIELD_SIZE, POPUP_W, POPUP_H);
     if (shield) {
-        bw_x11_surface_move_resize(shield, sx, sy, SHIELD_SIZE, SHIELD_SIZE);
+        bw_x11_surface_move_resize(shield, gm.shield_x, gm.shield_y, SHIELD_SIZE, SHIELD_SIZE);
         bw_x11_surface_raise(shield);
     }
     if (popup) {
-        bw_x11_surface_move_resize(popup, px, py, POPUP_W, ph);
+        bw_x11_surface_move_resize(popup, gm.popup_x, gm.popup_y, POPUP_W, gm.popup_h);
         if (g->popup_open) bw_x11_surface_raise(popup);
     }
 }
@@ -1998,11 +1906,11 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
     bw_x11_surface_t *popup = NULL;
 
     if (g.embedded) {
-        int sx, sy, px, py, ph;
-        compute_embedded_geometry(&g, &sx, &sy, &px, &py, &ph);
-        shield = bw_x11_surface_create(x11, g.lb_xid, sx, sy, SHIELD_SIZE, SHIELD_SIZE, NULL, true);
+        bw_gui_embedded_geom_t gm = bw_gui_compute_embedded_geometry(
+            g.lb_w, g.lb_h, g.chrome_h, SHIELD_SIZE, POPUP_W, POPUP_H);
+        shield = bw_x11_surface_create(x11, g.lb_xid, gm.shield_x, gm.shield_y, SHIELD_SIZE, SHIELD_SIZE, NULL, true);
         g.popup_open = !opts->start_collapsed;
-        popup = bw_x11_surface_create(x11, g.lb_xid, px, py, POPUP_W, ph, NULL, g.popup_open);
+        popup = bw_x11_surface_create(x11, g.lb_xid, gm.popup_x, gm.popup_y, POPUP_W, gm.popup_h, NULL, g.popup_open);
         if (popup && g.popup_open) {
             bw_x11_surface_raise(popup);
             bw_x11_set_focus(x11, popup->win_id);
@@ -2360,12 +2268,9 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                         open_new_login_editor(&g, cidx, &vault->ciphers[cidx]);
                     } else if (g.row_count > 0 && pt_in(mx, my, g.r_btn_d_del)) {
                         size_t cidx = g.rows[g.selected].cipher_idx;
-                        if (!g.confirm_del || g.confirm_del_idx != cidx) {
-                            g.confirm_del = true;
-                            g.confirm_del_idx = cidx;
+                        if (!bw_gui_confirm_delete_click(&g.confirm_del, &g.confirm_del_idx, cidx)) {
                             set_status(&g, "Click 'Sure?' again to move item to Bitwarden Trash.", false, false);
                         } else {
-                            g.confirm_del = false;
                             char derr[256] = {0};
                             if (bw_session_delete_cipher(vault, opts->db_path, cidx, derr, sizeof(derr))) {
                                 gui_sync_vault(&g, vault, opts->db_path, x11);

@@ -9,6 +9,7 @@
 #include "bw_store.h"
 #include "bw_tui.h"
 #include "bw_vault.h"
+#include "bw_watch.h"
 #include "bw_x11.h"
 
 #include <curl/curl.h>
@@ -51,6 +52,72 @@ static bool mkdir_p(const char *dir) {
     return ok;
 }
 
+typedef struct {
+    const char *exec_path;
+    const char *db_path;
+    bw_x11_conn_t *x11;
+} watch_posix_ctx_t;
+
+static bool watch_probe_x11(void *ctx, uint32_t *out_xid, bool *out_ready) {
+    watch_posix_ctx_t *p = (watch_posix_ctx_t *)ctx;
+    *out_ready = false;
+    *out_xid = 0;
+    if (!getenv("DISPLAY")) return false;
+    if (!p->x11) p->x11 = bw_x11_connect(NULL, 0);
+    if (!p->x11) return false;
+    *out_ready = true;
+    int w = 0, h = 0;
+    bool found = bw_x11_find_ladybird(p->x11, out_xid, &w, &h);
+    if (bw_x11_is_closed(p->x11)) {
+        bw_x11_disconnect(p->x11);
+        p->x11 = NULL;
+        found = false;
+    }
+    return found;
+}
+static uint32_t watch_read_det(void *ctx) { (void)ctx; return bw_instance_read_detached(NULL); }
+static void watch_clear_det(void *ctx) { (void)ctx; bw_instance_clear_detached(NULL); }
+static bool watch_other_owner(void *ctx, pid_t c) { (void)ctx; return bw_instance_live_owner(NULL, c) > 0; }
+static pid_t watch_spawn_child(void *ctx, int *out_key_fd) {
+    watch_posix_ctx_t *p = (watch_posix_ctx_t *)ctx;
+    *out_key_fd = -1;
+    int sv[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) sv[0] = sv[1] = -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (p->x11) bw_x11_disconnect(p->x11);
+        char fdarg[16] = "-1";
+        if (sv[1] >= 0) {
+            close(sv[0]);
+            fcntl(sv[1], F_SETFD, 0); /* inherited across exec */
+            snprintf(fdarg, sizeof(fdarg), "%d", sv[1]);
+        }
+        const char *child_argv[] = {
+            p->exec_path, "gui", "--foreground", "--collapsed",
+            "--key-fd", fdarg, "--db", p->db_path, NULL
+        };
+        execvp(p->exec_path, (char *const *)child_argv);
+        _exit(127);
+    }
+    if (sv[1] >= 0) close(sv[1]);
+    if (pid > 0) {
+        *out_key_fd = sv[0];
+    } else if (sv[0] >= 0) {
+        close(sv[0]);
+    }
+    return pid;
+}
+static bw_watch_child_state_t watch_poll_child(void *ctx, pid_t child) {
+    (void)ctx;
+    int st = 0;
+    pid_t r = waitpid(child, &st, WNOHANG);
+    if (r == 0) return BW_CHILD_RUNNING;
+    if (r == child && WIFEXITED(st) && WEXITSTATUS(st) == BW_EXIT_USER_DETACH)
+        return BW_CHILD_USER_DETACHED;
+    return BW_CHILD_EXITED;
+}
+static void watch_stop_child(void *ctx, pid_t child) { (void)ctx; bw_instance_stop_child(child); }
+
 static int cmd_watch(const char *self_exe, const char *db_path) {
     signal(SIGTERM, on_watch_sig);
     signal(SIGINT, on_watch_sig);
@@ -64,102 +131,28 @@ static int cmd_watch(const char *self_exe, const char *db_path) {
         exec_path = resolved_exe;
     }
 
-    pid_t child = -1;
-    uint32_t attached_xid = 0;
-    uint32_t detached_xid = 0;
-    bw_x11_conn_t *x11 = NULL;
-
-    bw_keyhold_holder_t kh;
-    bw_keyhold_holder_init(&kh, time(NULL));
+    watch_posix_ctx_t pctx = { .exec_path = exec_path, .db_path = db_path, .x11 = NULL };
+    bw_watch_host_t host = {
+        .ctx = &pctx,
+        .probe_ladybird = watch_probe_x11,
+        .read_detached = watch_read_det,
+        .clear_detached = watch_clear_det,
+        .has_other_owner = watch_other_owner,
+        .spawn_child = watch_spawn_child,
+        .poll_child = watch_poll_child,
+        .stop_child = watch_stop_child,
+        .now_sec = NULL
+    };
+    bw_watch_t watcher;
+    bw_watch_init(&watcher, time(NULL));
 
     while (!g_watch_stop) {
-        bw_keyhold_holder_drain(&kh);
-        if (child > 0) {
-            int st = 0;
-            pid_t r = waitpid(child, &st, WNOHANG);
-            if (r == child || r < 0) {
-                if (r == child && WIFEXITED(st) && WEXITSTATUS(st) == BW_EXIT_USER_DETACH) {
-                    detached_xid = attached_xid;
-                }
-                child = -1;
-                attached_xid = 0;
-                bw_keyhold_holder_on_child_exit(&kh, time(NULL));
-            }
-        }
-        /* Vault timeout while no Ladybird is open: forget the key. */
-        bw_keyhold_holder_tick_expiry(&kh, child > 0, time(NULL));
-
-        if (getenv("DISPLAY")) {
-            if (!x11) x11 = bw_x11_connect(NULL, 0);
-            if (x11) {
-                uint32_t lb_xid = 0;
-                int w = 0, h = 0;
-                bool found = bw_x11_find_ladybird(x11, &lb_xid, &w, &h);
-                if (bw_x11_is_closed(x11)) {
-                    bw_x11_disconnect(x11);
-                    x11 = NULL;
-                    found = false;
-                }
-
-                if (!found) {
-                    if (detached_xid) bw_instance_clear_detached(NULL);
-                    detached_xid = 0;
-                } else {
-                    /* A detach made by any instance (ours or one started by hand) holds for that window. */
-                    uint32_t marked = bw_instance_read_detached(NULL);
-                    if (marked && marked == lb_xid) detached_xid = lb_xid;
-                    else if (marked) bw_instance_clear_detached(NULL); /* stale: that window is gone */
-                }
-
-                /* Another live instance (e.g. started by hand) owns the extension: leave it alone. */
-                bool other_owner = bw_instance_live_owner(NULL, child > 0 ? child : 0) > 0;
-
-                if (found && child <= 0 && lb_xid != detached_xid && !other_owner) {
-                    int sv[2] = { -1, -1 };
-                    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) sv[0] = sv[1] = -1;
-                    pid_t p = fork();
-                    if (p == 0) {
-                        if (x11) bw_x11_disconnect(x11);
-                        char fdarg[16] = "-1";
-                        if (sv[1] >= 0) {
-                            close(sv[0]);
-                            fcntl(sv[1], F_SETFD, 0); /* inherited across exec */
-                            snprintf(fdarg, sizeof(fdarg), "%d", sv[1]);
-                        }
-                        const char *child_argv[] = {
-                            exec_path, "gui", "--foreground", "--collapsed",
-                            "--key-fd", fdarg, "--db", db_path, NULL
-                        };
-                        execvp(exec_path, (char *const *)child_argv);
-                        _exit(127);
-                    }
-                    if (sv[1] >= 0) close(sv[1]);
-                    if (p > 0) {
-                        child = p;
-                        attached_xid = lb_xid;
-                        bw_keyhold_holder_attach_child(&kh, sv[0]);
-                    } else if (sv[0] >= 0) {
-                        close(sv[0]);
-                    }
-                } else if (!found && child > 0) {
-                    bw_instance_stop_child(child);
-                    child = -1;
-                    attached_xid = 0;
-                    bw_keyhold_holder_on_child_exit(&kh, time(NULL));
-                } else if (found && child > 0 && attached_xid != 0 && lb_xid != attached_xid) {
-                    bw_instance_stop_child(child);
-                    child = -1;
-                    attached_xid = 0;
-                    bw_keyhold_holder_on_child_exit(&kh, time(NULL));
-                }
-            }
-        }
+        bw_watch_step(&watcher, &host);
         usleep(500000);
     }
 
-    bw_instance_stop_child(child);
-    bw_keyhold_holder_free(&kh);
-    bw_x11_disconnect(x11);
+    bw_watch_shutdown(&watcher, &host);
+    bw_x11_disconnect(pctx.x11);
     return 0;
 }
 
@@ -867,19 +860,13 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "No matching Bitwarden login found for active Ladybird tab.\n");
                     rc = 1;
                 } else {
-                    char code[16] = {0};
-                    if (chosen->totp && chosen->totp[0]) {
-                        bw_totp_generate(chosen->totp, time(NULL), code, sizeof(code), NULL, NULL);
-                    }
-                    int filled = 0;
-                    if (bw_lb_autofill(&lb, chosen->username, chosen->password,
-                                       code[0] ? code : NULL, &filled)) {
-                        printf("Autofilled %d field(s) for '%s'.\n", filled, chosen->name);
+                    char msg[256] = {0};
+                    if (bw_lb_autofill_cipher(&lb, chosen, msg, sizeof(msg))) {
+                        printf("%s\n", msg);
                     } else {
-                        fprintf(stderr, "Autofill failed: %s\n", lb.last_error);
+                        fprintf(stderr, "Autofill failed: %s\n", msg);
                         rc = 1;
                     }
-                    bw_memzero(code, sizeof(code));
                 }
             }
             bw_lb_close(&lb);

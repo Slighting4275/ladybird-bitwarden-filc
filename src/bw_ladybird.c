@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define W3C_ELEM_KEY "element-6066-11e4-a52e-4f735466cecf"
@@ -42,6 +43,29 @@ static bool wd_request(bw_lb_conn_t *c,
                        bw_json_val_t **out_json) {
     if (out_status) *out_status = 0;
     if (out_json) *out_json = NULL;
+
+    if (c && c->wd_transport) {
+        long status = 0;
+        char *body = NULL;
+        bool ok = c->wd_transport(c->wd_transport_ctx, method, path, json_body, &status, &body);
+        if (!ok) {
+            snprintf(c->last_error, sizeof(c->last_error), "WebDriver %s %s failed", method, path);
+            if (body) { bw_memzero(body, strlen(body)); free(body); }
+            return false;
+        }
+        if (out_status) *out_status = status;
+        if (body && body[0]) {
+            bw_json_val_t *parsed = bw_json_parse(body, strlen(body));
+            if (out_json) *out_json = parsed;
+            else bw_json_free(parsed);
+        }
+        if (body) { bw_memzero(body, strlen(body)); free(body); }
+        if (status < 200 || status >= 300) {
+            snprintf(c->last_error, sizeof(c->last_error), "WebDriver HTTP %ld on %s", status, path);
+            return false;
+        }
+        return true;
+    }
 
     char url[640];
     snprintf(url, sizeof(url), "http://%s:%d%s", c->host, c->port, path);
@@ -878,63 +902,29 @@ bool bw_lb_autofill(bw_lb_conn_t *c,
     return true;
 }
 
-static bool pipe_to_exec(const char *const argv[], const char *text) {
-    int pfd[2];
-    if (pipe(pfd) != 0) return false;
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
+bool bw_lb_autofill_cipher(bw_lb_conn_t *c,
+                           const bw_cipher_t *cipher,
+                           char *msg_buf,
+                           size_t msg_cap) {
+    if (!c || !cipher || cipher->type != BW_CIPHER_LOGIN) {
+        if (msg_buf && msg_cap) snprintf(msg_buf, msg_cap, "Selected item is not a login.");
         return false;
     }
-    if (pid == 0) {
-        dup2(pfd[0], STDIN_FILENO);
-        close(pfd[0]);
-        close(pfd[1]);
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > 2) close(devnull);
-        }
-        execvp(argv[0], (char *const *)argv);
-        _exit(127);
+    char code[16] = {0};
+    if (cipher->totp && cipher->totp[0]) {
+        bw_totp_generate(cipher->totp, time(NULL), code, sizeof(code), NULL, NULL);
     }
-    close(pfd[0]);
-    size_t len = strlen(text);
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(pfd[1], text + off, len - off);
-        if (w <= 0) break;
-        off += (size_t)w;
-    }
-    close(pfd[1]);
-    int st = 0;
-    if (waitpid(pid, &st, 0) < 0) return false;
-    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
-}
-
-bool bw_clipboard_copy(const char *text) {
-    if (!text) return false;
-    if (getenv("WAYLAND_DISPLAY")) {
-        const char *wl[] = { "wl-copy", NULL };
-        if (pipe_to_exec(wl, text)) return true;
-    }
-    if (getenv("DISPLAY")) {
-        const char *xc[] = { "xclip", "-selection", "clipboard", NULL };
-        if (pipe_to_exec(xc, text)) return true;
-        const char *xs[] = { "xsel", "--clipboard", "--input", NULL };
-        if (pipe_to_exec(xs, text)) return true;
-    }
-    /* OSC 52 terminal clipboard fallback */
-    if (isatty(STDOUT_FILENO)) {
-        char *b64 = bw_b64_encode((const uint8_t *)text, strlen(text));
-        if (b64) {
-            fprintf(stdout, "\033]52;c;%s\007", b64);
-            fflush(stdout);
-            bw_free_secret(b64);
-            return true;
+    int filled = 0;
+    bool ok = bw_lb_autofill(c, cipher->username, cipher->password,
+                             code[0] ? code : NULL, &filled);
+    bw_memzero(code, sizeof(code));
+    if (msg_buf && msg_cap) {
+        if (ok) {
+            snprintf(msg_buf, msg_cap, "Autofilled %d field(s) for '%s'.",
+                     filled, cipher->name ? cipher->name : "");
+        } else {
+            snprintf(msg_buf, msg_cap, "%s", c->last_error[0] ? c->last_error : "Autofill failed.");
         }
     }
-    return false;
+    return ok;
 }

@@ -15,6 +15,7 @@
 #include "../src/bw_store.h"
 #include "../src/bw_ttf.h"
 #include "../src/bw_vault.h"
+#include "../src/bw_watch.h"
 #include "../src/bw_x11.h"
 
 #include <arpa/inet.h>
@@ -1489,6 +1490,162 @@ static void test_deepened_modules(void) {
     bw_tab_tracker_free(&wl_tt);
 }
 
+typedef struct {
+    int filled_calls;
+    bool saw_totp;
+} fake_wd_ctx_t;
+
+static bool fake_wd_transport(void *ctx, const char *method, const char *path,
+                              const char *json_body, long *out_status, char **out_body) {
+    fake_wd_ctx_t *f = (fake_wd_ctx_t *)ctx;
+    *out_status = 200;
+    if (strcmp(method, "POST") == 0 && strstr(path, "/elements")) {
+        *out_body = bw_strdup("{\"value\":["
+            "{\"element-6066-11e4-a52e-4f735466cecf\":\"u1\"},"
+            "{\"element-6066-11e4-a52e-4f735466cecf\":\"p1\"},"
+            "{\"element-6066-11e4-a52e-4f735466cecf\":\"t1\"}]}");
+        return true;
+    }
+    if (strcmp(method, "GET") == 0 && strstr(path, "/enabled")) {
+        *out_body = bw_strdup("{\"value\":true}"); return true;
+    }
+    if (strcmp(method, "GET") == 0 && strstr(path, "/element/u1/attribute/type")) {
+        *out_body = bw_strdup("{\"value\":\"email\"}"); return true;
+    }
+    if (strcmp(method, "GET") == 0 && strstr(path, "/element/p1/attribute/type")) {
+        *out_body = bw_strdup("{\"value\":\"password\"}"); return true;
+    }
+    if (strcmp(method, "GET") == 0 && strstr(path, "/element/t1/attribute/type")) {
+        *out_body = bw_strdup("{\"value\":\"text\"}"); return true;
+    }
+    if (strcmp(method, "GET") == 0 && strstr(path, "/element/t1/attribute/name")) {
+        *out_body = bw_strdup("{\"value\":\"otp\"}"); return true;
+    }
+    if (strcmp(method, "GET") == 0 && strstr(path, "/attribute/")) {
+        *out_body = bw_strdup("{\"value\":\"\"}"); return true;
+    }
+    if (strcmp(method, "POST") == 0 && strstr(path, "/value")) {
+        f->filled_calls++;
+        if (strstr(path, "/element/t1/value") && json_body && strlen(json_body) > 10) f->saw_totp = true;
+        *out_body = bw_strdup("{\"value\":null}");
+        return true;
+    }
+    *out_body = bw_strdup("{\"value\":null}");
+    return true;
+}
+
+typedef struct {
+    bool display_ready;
+    bool found;
+    uint32_t xid;
+    uint32_t detached_file;
+    bool other_owner;
+    pid_t next_pid;
+    bw_watch_child_state_t child_state;
+    int spawns;
+    int stops;
+    time_t now;
+} fake_watch_host_t;
+
+static bool fw_probe(void *c, uint32_t *ox, bool *or_) {
+    fake_watch_host_t *h = (fake_watch_host_t *)c;
+    *or_ = h->display_ready; *ox = h->found ? h->xid : 0; return h->found;
+}
+static uint32_t fw_rdet(void *c) { return ((fake_watch_host_t *)c)->detached_file; }
+static void fw_cdet(void *c) { ((fake_watch_host_t *)c)->detached_file = 0; }
+static bool fw_other(void *c, pid_t ch) { (void)ch; return ((fake_watch_host_t *)c)->other_owner; }
+static pid_t fw_spawn(void *c, int *kfd) {
+    fake_watch_host_t *h = (fake_watch_host_t *)c;
+    *kfd = -1; h->spawns++; return h->next_pid++;
+}
+static bw_watch_child_state_t fw_poll(void *c, pid_t ch) { (void)ch; return ((fake_watch_host_t *)c)->child_state; }
+static void fw_stop(void *c, pid_t ch) { (void)ch; ((fake_watch_host_t *)c)->stops++; }
+static time_t fw_now(void *c) { return ((fake_watch_host_t *)c)->now; }
+
+static void test_round2_deepenings(void) {
+    /* 1. bw_ladybird transport seam + bw_lb_autofill_cipher */
+    fake_wd_ctx_t wd = {0};
+    bw_lb_conn_t lb;
+    bw_lb_init(&lb);
+    lb.mode = BW_LB_WEBDRIVER;
+    lb.session_id = bw_strdup("sess-1");
+    lb.wd_transport = fake_wd_transport;
+    lb.wd_transport_ctx = &wd;
+    bw_cipher_t lc;
+    memset(&lc, 0, sizeof(lc));
+    lc.type = BW_CIPHER_LOGIN;
+    lc.name = "Example";
+    lc.username = "alice@example.com";
+    lc.password = "s3cr3t";
+    lc.totp = "JBSWY3DPEHPK3PXP";
+    char amsg[160] = {0};
+    CHECK(bw_lb_autofill_cipher(&lb, &lc, amsg, sizeof(amsg)) && wd.filled_calls == 3 && wd.saw_totp,
+          "ladybird: transport seam + bw_lb_autofill_cipher fills user/pass/totp");
+    free(lb.session_id);
+    lb.session_id = NULL;
+    lb.mode = BW_LB_NONE;
+
+    /* 2. bw_watch supervisor state machine */
+    fake_watch_host_t fh = { .display_ready = true, .found = true, .xid = 0x100,
+                             .next_pid = 42, .child_state = BW_CHILD_RUNNING, .now = 100 };
+    bw_watch_host_t wh = {
+        .ctx = &fh, .probe_ladybird = fw_probe, .read_detached = fw_rdet,
+        .clear_detached = fw_cdet, .has_other_owner = fw_other,
+        .spawn_child = fw_spawn, .poll_child = fw_poll, .stop_child = fw_stop, .now_sec = fw_now
+    };
+    bw_watch_t w;
+    bw_watch_init(&w, 100);
+    bw_watch_step(&w, &wh);
+    CHECK(w.child == 42 && w.attached_xid == 0x100 && fh.spawns == 1, "watch: attaches to Ladybird");
+    fh.child_state = BW_CHILD_USER_DETACHED;
+    bw_watch_step(&w, &wh);
+    CHECK(w.child == -1 && w.detached_xid == 0x100 && fh.spawns == 1,
+          "watch: user detach suppresses respawn on same window");
+    fh.found = false;
+    bw_watch_step(&w, &wh);
+    CHECK(w.detached_xid == 0, "watch: closing Ladybird clears detach memory");
+    fh.found = true; fh.xid = 0x200; fh.child_state = BW_CHILD_RUNNING;
+    bw_watch_step(&w, &wh);
+    CHECK(w.child == 43 && w.attached_xid == 0x200, "watch: attaches to new Ladybird window");
+    fh.xid = 0x300;
+    bw_watch_step(&w, &wh);
+    CHECK(w.child == -1 && fh.stops == 1, "watch: stops old child on XID switch");
+    fh.other_owner = true;
+    bw_watch_step(&w, &wh);
+    CHECK(w.child == -1 && fh.spawns == 2, "watch: yields when another instance owns pidfile");
+    bw_watch_shutdown(&w, &wh);
+
+    /* 3. Deepened bw_gui_state: detail projection, geometry, delete confirm */
+    bw_custom_field_t cf[3] = {
+        { .name = "PIN", .value = "9999", .type = BW_FIELD_HIDDEN },
+        { .name = "Link", .value = "ignored", .type = BW_FIELD_LINKED },
+        { .name = "Dept", .value = "Eng", .type = BW_FIELD_TEXT }
+    };
+    bw_cipher_t ic;
+    memset(&ic, 0, sizeof(ic));
+    ic.id_first = "Alice"; ic.id_ssn = "000-00-0000"; ic.notes = "hello";
+    ic.fields = cf; ic.field_count = 3;
+    detail_kv_t id_kvs[18], ex_kvs[8];
+    size_t nid = bw_gui_collect_identity_fields(&ic, id_kvs);
+    size_t nex = bw_gui_collect_extra_fields(&ic, ex_kvs, 8);
+    CHECK(nid == 2 && !id_kvs[0].secret && id_kvs[1].secret,
+          "gui_state: identity projection marks SSN secret");
+    CHECK(nex == 3 && ex_kvs[0].secret && strcmp(ex_kvs[1].label, "Dept") == 0 &&
+          strcmp(ex_kvs[2].label, "Notes") == 0,
+          "gui_state: extra fields skip linked, mark hidden secret, append notes");
+    bw_gui_embedded_geom_t gm = bw_gui_compute_embedded_geometry(1280, 800, 117, 28, 380, 520);
+    CHECK(gm.shield_x == 1280 - 28 - 10 && gm.popup_y == 118 && gm.popup_h == 520,
+          "gui_state: embedded geometry places shield and popup");
+    bool cdel = false; size_t cidx = 0;
+    CHECK(!bw_gui_confirm_delete_click(&cdel, &cidx, 5) && cdel && cidx == 5, "gui_state: 1st click arms delete");
+    CHECK(!bw_gui_confirm_delete_click(&cdel, &cidx, 6) && cdel && cidx == 6, "gui_state: different item re-arms");
+    CHECK(bw_gui_confirm_delete_click(&cdel, &cidx, 6) && !cdel, "gui_state: 2nd click confirms delete");
+
+    /* 4. Internal connected-fd seams reject invalid fds cleanly */
+    CHECK(bw_atspi_connect_fd(-1, NULL, 0) == NULL, "atspi: connect_fd(-1) returns NULL");
+    CHECK(bw_x11_connect_fd(-1, 0, false, NULL, 0) == NULL, "x11: connect_fd(-1) returns NULL");
+}
+
 int main(void) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     test_json();
@@ -1504,6 +1661,7 @@ int main(void) {
     test_item_keys();
     test_key_handoff();
     test_deepened_modules();
+    test_round2_deepenings();
     test_api_crud_and_auth();
     test_e2e_real_ladybird_webdriver();
     test_e2e_real_ladybird_devtools();

@@ -1,4 +1,5 @@
 #include "bw_tui.h"
+#include "bw_clipboard.h"
 #include "bw_crypto.h"
 #include "bw_json.h"
 #include "bw_session.h"
@@ -340,20 +341,7 @@ int bw_tui_run(bw_vault_t *vault,
                              "Direct autofill requires WebDriver mode (use [u]/[p]/[t] to copy in DevTools mode).");
                 } else {
                     const bw_cipher_t *c = &vault->ciphers[rows[selected].cipher_idx];
-                    char totp_code[16] = {0};
-                    if (c->totp && c->totp[0]) {
-                        bw_totp_generate(c->totp, time(NULL), totp_code, sizeof(totp_code), NULL, NULL);
-                    }
-                    int filled = 0;
-                    if (bw_lb_autofill(lb, c->username, c->password,
-                                       totp_code[0] ? totp_code : NULL, &filled)) {
-                        snprintf(status_msg, sizeof(status_msg),
-                                 "Autofilled %d field(s) in Ladybird for '%s'.",
-                                 filled, c->name ? c->name : "");
-                    } else {
-                        snprintf(status_msg, sizeof(status_msg), "Autofill failed: %s", lb->last_error);
-                    }
-                    bw_memzero(totp_code, sizeof(totp_code));
+                    bw_lb_autofill_cipher(lb, c, status_msg, sizeof(status_msg));
                 }
                 break;
             case 'u':

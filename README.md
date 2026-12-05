@@ -33,7 +33,7 @@ All cryptographic operations run under Fil-C's memory-safe InvisiCaps + concurre
 ```sh
 filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
   src/bw_json.c src/bw_crypto.c src/bw_api.c src/bw_store.c \
-  src/bw_vault.c src/bw_idna.c src/bw_psl.c src/bw_psl_data.c src/bw_session.c src/bw_keyhold.c src/bw_instance.c src/bw_ladybird.c src/bw_atspi.c src/bw_tab.c src/bw_x11.c src/bw_ttf.c src/bw_gui_state.c src/bw_gui.c src/bw_tui.c src/main.c \
+  src/bw_vault.c src/bw_idna.c src/bw_psl.c src/bw_psl_data.c src/bw_session.c src/bw_keyhold.c src/bw_instance.c src/bw_watch.c src/bw_clipboard.c src/bw_ladybird.c src/bw_atspi.c src/bw_tab.c src/bw_x11.c src/bw_ttf.c src/bw_gui_state.c src/bw_gui.c src/bw_tui.c src/main.c \
   -o ladybird-bw -lcurl -lcrypto -lssl -lsqlite3 -lncurses -lm -lpthread
 
 filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
@@ -80,7 +80,7 @@ filcc -std=c23 -O2 -Wall -Wextra -Werror tools/gen_psl.c src/bw_idna.c -o gen_ps
 ```sh
 filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
   src/bw_json.c src/bw_crypto.c src/bw_api.c src/bw_store.c \
-  src/bw_vault.c src/bw_idna.c src/bw_psl.c src/bw_psl_data.c src/bw_session.c src/bw_keyhold.c src/bw_instance.c src/bw_ladybird.c src/bw_atspi.c src/bw_tab.c src/bw_x11.c src/bw_ttf.c src/bw_gui_state.c src/bw_gui.c tests/test_all.c \
+  src/bw_vault.c src/bw_idna.c src/bw_psl.c src/bw_psl_data.c src/bw_session.c src/bw_keyhold.c src/bw_instance.c src/bw_watch.c src/bw_clipboard.c src/bw_ladybird.c src/bw_atspi.c src/bw_tab.c src/bw_x11.c src/bw_ttf.c src/bw_gui_state.c src/bw_gui.c tests/test_all.c \
   -o test_all -lcurl -lcrypto -lssl -lsqlite3 -lm -lpthread && ./test_all
 ```
 
@@ -91,8 +91,10 @@ filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -We
 | `src/bw_session.c` | Deep session lifecycle: login, Email 2FA, unlock, typed 401 refresh-retry, sync, and cipher create/update/delete |
 | `src/bw_tab.c` | Deep active-tab tracker: X11 title → AT-SPI backoff/editing-hold → DevTools/WebDriver fallback + single stale-URL clear invariant |
 | `src/bw_keyhold.c` | Memory-only session key handoff over `AF_UNIX` `SOCK_SEQPACKET` (watcher holder + child adoption/reporting + undumpable hardening) |
-| `src/bw_instance.c` | Single-instance coordination: XDG state directory, atomic pidfile takeover/release, detach markers, bounded child stop |
-| `src/bw_gui_state.c` | Headless GUI state & actions: UTF-8 text editing, row filtering, truncation preservation, clipboard/auto-lock timers |
+| `src/bw_instance.c` | Single-instance coordination: XDG state directory, atomic pidfile takeover/release, detach markers, bounded child stop, executable discovery |
+| `src/bw_watch.c` | Deep watcher supervisor: attach, detach, takeover, window-switch, and keyhold expiry behind an injectable host seam |
+| `src/bw_gui_state.c` | Headless GUI state & actions: UTF-8 text editing, row filtering, detail projection, embedded geometry, delete confirm, truncation preservation, timers |
+| `src/bw_clipboard.c` | Cross-display CLI/TUI clipboard helper (`wl-copy`, `xclip`, `xsel`, OSC 52) |
 | `src/bw_gui.c` / `src/bw_x11.c` / `src/bw_ttf.c` | Pure-C23 X11 wire-protocol toolbar shield, dropdown popup, software renderer, and TTF text |
 | `src/bw_atspi.c` / `src/bw_ladybird.c` | Pure-C23 D-Bus AT-SPI address-bar client + optional WebDriver/DevTools fallback |
 | `src/bw_vault.c` / `src/bw_psl.c` / `src/bw_idna.c` | Vault decryption (including per-item cipher keys) and official Bitwarden URI matching |

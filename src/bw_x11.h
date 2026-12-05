@@ -68,6 +68,9 @@ typedef struct {
 } bw_x11_surface_t;
 
 bw_x11_conn_t *bw_x11_connect(char *err_buf, size_t err_cap);
+/* Connected-fd seam: takes ownership of an already-connected X11 socket fd,
+   runs the X11 handshake + atom interning, and returns a live handle. */
+bw_x11_conn_t *bw_x11_connect_fd(int fd, int disp_num, bool use_xauth, char *err_buf, size_t err_cap);
 void bw_x11_disconnect(bw_x11_conn_t *c);
 uint32_t bw_x11_root(const bw_x11_conn_t *c);
 bool bw_x11_is_closed(const bw_x11_conn_t *c);

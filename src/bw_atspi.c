@@ -324,23 +324,8 @@ static bool parse_unix_address(const char *address, struct sockaddr_un *sa, sock
     return false;
 }
 
-bw_atspi_t *bw_atspi_connect(const char *address, char *err, size_t err_cap) {
-    struct sockaddr_un sa;
-    socklen_t sl = 0;
-    if (!address || !parse_unix_address(address, &sa, &sl)) {
-        if (err && err_cap) snprintf(err, err_cap, "no usable accessibility bus address");
-        return NULL;
-    }
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        if (err && err_cap) snprintf(err, err_cap, "socket: %s", strerror(errno));
-        return NULL;
-    }
-    if (connect(fd, (struct sockaddr *)&sa, sl) != 0) {
-        if (err && err_cap) snprintf(err, err_cap, "connect accessibility bus: %s", strerror(errno));
-        close(fd);
-        return NULL;
-    }
+bw_atspi_t *bw_atspi_connect_fd(int fd, char *err, size_t err_cap) {
+    if (fd < 0) return NULL;
     bw_atspi_t *a = calloc(1, sizeof(*a));
     if (!a) { close(fd); return NULL; }
     a->fd = fd;
@@ -365,6 +350,26 @@ bw_atspi_t *bw_atspi_connect(const char *address, char *err, size_t err_cap) {
     }
     reply_free(&r);
     return a;
+}
+
+bw_atspi_t *bw_atspi_connect(const char *address, char *err, size_t err_cap) {
+    struct sockaddr_un sa;
+    socklen_t sl = 0;
+    if (!address || !parse_unix_address(address, &sa, &sl)) {
+        if (err && err_cap) snprintf(err, err_cap, "no usable accessibility bus address");
+        return NULL;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        if (err && err_cap) snprintf(err, err_cap, "socket: %s", strerror(errno));
+        return NULL;
+    }
+    if (connect(fd, (struct sockaddr *)&sa, sl) != 0) {
+        if (err && err_cap) snprintf(err, err_cap, "connect accessibility bus: %s", strerror(errno));
+        close(fd);
+        return NULL;
+    }
+    return bw_atspi_connect_fd(fd, err, err_cap);
 }
 
 void bw_atspi_close(bw_atspi_t *a) {

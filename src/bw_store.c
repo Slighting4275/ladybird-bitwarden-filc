@@ -197,16 +197,16 @@ bool bw_store_load(const char *db_path,
     out_acct->kdf.parallelism = s ? atoi(s) : 4;
     free(s);
     s = kv_get(db, "vault_timeout_min");
-    out_acct->settings.vault_timeout_min = s ? atoi(s) : 15;
+    out_acct->settings.vault_timeout_min = s ? atoi(s) : 0;
     free(s);
     s = kv_get(db, "clipboard_clear_sec");
     out_acct->settings.clipboard_clear_sec = s ? atoi(s) : 30;
     free(s);
     s = kv_get(db, "default_uri_match");
-    out_acct->settings.default_uri_match = s ? atoi(s) : BW_URI_MATCH_DOMAIN;
-    if (out_acct->settings.default_uri_match < BW_URI_MATCH_DOMAIN ||
-        out_acct->settings.default_uri_match > BW_URI_MATCH_NEVER)
-        out_acct->settings.default_uri_match = BW_URI_MATCH_DOMAIN;
+    int match_val = s ? atoi(s) : (int)BW_URI_MATCH_DOMAIN;
+    if (match_val < (int)BW_URI_MATCH_DOMAIN || match_val > (int)BW_URI_MATCH_NEVER)
+        match_val = (int)BW_URI_MATCH_DOMAIN;
+    out_acct->settings.default_uri_match = (bw_uri_match_t)match_val;
     free(s);
 
     sqlite3_close(db);

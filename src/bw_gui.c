@@ -1552,12 +1552,12 @@ static void draw_popup(bw_x11_surface_t *s, gui_state_t *g, const bw_vault_t *va
         }
         y += 40;
 
-        bool by_policy = vault->policy_uri_match >= 0;
+        bool by_policy = vault->policy_uri_match != BW_URI_MATCH_DEFAULT;
         draw_text(&c, true, 12, pad + 2, y,
                   by_policy ? "Default URI Match (set by organization)" : "Default URI Match Detection",
                   COL_TEXT_MUTED, cw);
         y += 18;
-        int cur_match = by_policy ? vault->policy_uri_match : vault->settings.default_uri_match;
+        bw_uri_match_t cur_match = by_policy ? vault->policy_uri_match : vault->settings.default_uri_match;
         int mw = (cw - 20) / 6;
         for (int i = 0; i < 6; i++) {
             g->r_set_match[i] = (rect_t){ pad + i * (mw + 4), y, mw, 28 };
@@ -1996,18 +1996,26 @@ static void refresh_browser_tab(gui_state_t *g, const bw_vault_t *vault,
             }
         }
     }
-    if (!from_atspi && lb && lb->mode != BW_LB_NONE) {
-        bw_browser_tab_t nt;
-        if (bw_lb_find_active_tab_by_title(lb, g->x11_tab_title, &nt)) {
-            if ((!g->active_tab.url && nt.url) ||
-                (g->active_tab.url && nt.url && strcmp(g->active_tab.url, nt.url) != 0)) {
+    if (!from_atspi) {
+        if (lb && lb->mode != BW_LB_NONE) {
+            bw_browser_tab_t nt;
+            if (bw_lb_find_active_tab_by_title(lb, g->x11_tab_title, &nt)) {
+                if ((!g->active_tab.url && nt.url) ||
+                    (g->active_tab.url && nt.url && strcmp(g->active_tab.url, nt.url) != 0)) {
+                    changed = true;
+                }
+                free(g->active_tab.id); free(g->active_tab.title); free(g->active_tab.url);
+                g->active_tab = nt;
+            } else if (g->active_tab.url) {
+                /* The shown tab can't be told right now (loading, or two tabs share a title):
+                   forget the old URL rather than keep showing the previous site's logins. */
+                free(g->active_tab.id); free(g->active_tab.title); free(g->active_tab.url);
+                memset(&g->active_tab, 0, sizeof(g->active_tab));
                 changed = true;
             }
-            free(g->active_tab.id); free(g->active_tab.title); free(g->active_tab.url);
-            g->active_tab = nt;
         } else if (g->active_tab.url) {
-            /* The shown tab can't be told right now (loading, or two tabs share a title):
-               forget the old URL rather than keep showing the previous site's logins. */
+            /* AT-SPI missed or errored and DevTools is disabled: forget the old URL rather
+               than keep showing the previous site's logins. */
             free(g->active_tab.id); free(g->active_tab.title); free(g->active_tab.url);
             memset(&g->active_tab, 0, sizeof(g->active_tab));
             changed = true;
@@ -2124,6 +2132,39 @@ static void lock_now(gui_state_t *g, bw_vault_t *vault, bw_x11_conn_t *x11, cons
     focus_field(g, FIELD_UNLOCK_PW);
     g->dirty_shield = true;
     set_status(g, reason, false, false);
+}
+
+typedef struct {
+    bool known;
+    bool unlocked;
+    int timeout_min;
+    bw_symkey_t key;
+} kh_sync_state_t;
+
+static void kh_sync_init(kh_sync_state_t *st, const bw_vault_t *vault) {
+    st->known = vault->unlocked;
+    st->unlocked = vault->unlocked;
+    st->timeout_min = vault->settings.vault_timeout_min;
+    st->key = vault->user_key;
+}
+
+static void kh_sync_step(kh_sync_state_t *st, const bw_vault_t *vault, const bw_gui_opts_t *opts) {
+    if (!opts || !opts->key_link) return;
+    if (st->known && st->unlocked == vault->unlocked &&
+        st->timeout_min == vault->settings.vault_timeout_min &&
+        (!vault->unlocked || memcmp(&st->key, &vault->user_key, sizeof(st->key)) == 0)) {
+        return;
+    }
+    bw_keyhold_rec_t rec = { .has_key = vault->unlocked,
+                             .timeout_min = vault->settings.vault_timeout_min };
+    if (vault->unlocked) rec.key = vault->user_key;
+    bw_keyhold_send(opts->key_fd, &rec);
+    bw_keyhold_clear(&rec);
+    st->known = true;
+    st->unlocked = vault->unlocked;
+    st->timeout_min = vault->settings.vault_timeout_min;
+    bw_memzero(&st->key, sizeof(st->key));
+    if (vault->unlocked) st->key = vault->user_key;
 }
 
 int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
@@ -2283,27 +2324,11 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
        lock state, key or timeout, so every lock path (button, auto-lock, expired session,
        logout) makes it forget the key, and every unlock lets the next window skip the
        password. It starts as what main() unlocked with, which the daemon already holds. */
-    bool kh_known = vault->unlocked;
-    bool kh_unlocked = vault->unlocked;
-    int kh_timeout = vault->settings.vault_timeout_min;
-    bw_symkey_t kh_key = vault->user_key;
+    kh_sync_state_t kh_state;
+    kh_sync_init(&kh_state, vault);
 
     while (!g.quit) {
-        if (opts->key_link &&
-            (!kh_known || kh_unlocked != vault->unlocked ||
-             kh_timeout != vault->settings.vault_timeout_min ||
-             (vault->unlocked && memcmp(&kh_key, &vault->user_key, sizeof(kh_key)) != 0))) {
-            bw_keyhold_rec_t rec = { .has_key = vault->unlocked,
-                                     .timeout_min = vault->settings.vault_timeout_min };
-            if (vault->unlocked) rec.key = vault->user_key;
-            bw_keyhold_send(opts->key_fd, &rec);
-            bw_keyhold_clear(&rec);
-            kh_known = true;
-            kh_unlocked = vault->unlocked;
-            kh_timeout = vault->settings.vault_timeout_min;
-            bw_memzero(&kh_key, sizeof(kh_key));
-            if (vault->unlocked) kh_key = vault->user_key;
-        }
+        kh_sync_step(&kh_state, vault, opts);
         if (g_gui_sigusr1) {
             g.user_detached = true;
             g.quit = true;
@@ -2793,10 +2818,10 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                     }
                     for (int i = 0; i < 6; i++) {
                         if (!pt_in(mx, my, g.r_set_match[i])) continue;
-                        if (vault->policy_uri_match >= 0) {
+                        if (vault->policy_uri_match != BW_URI_MATCH_DEFAULT) {
                             set_status(&g, "Your organization's policy sets the default URI match.", true, false);
                         } else {
-                            vault->settings.default_uri_match = MATCH_OPTS[i];
+                            vault->settings.default_uri_match = (bw_uri_match_t)MATCH_OPTS[i];
                             bw_session_persist(vault, NULL, opts->db_path, NULL, 0);
                             rebuild_rows(&g, vault);
                             set_status(&g, "Updated default URI match detection.", false, true);
@@ -2928,7 +2953,7 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
     bw_x11_clipboard_clear(x11);
     free(g.rows);
     free(g.x11_tab_title);
-    bw_memzero(&kh_key, sizeof(kh_key));
+    bw_memzero(&kh_state.key, sizeof(kh_state.key));
     bw_atspi_close(g.atspi);
     free(g.active_tab.id); free(g.active_tab.title); free(g.active_tab.url);
     bw_x11_surface_destroy(popup);

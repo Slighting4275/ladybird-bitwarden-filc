@@ -53,9 +53,9 @@ typedef struct {
 } bw_kdf_params_t;
 
 typedef struct {
-    int vault_timeout_min;    /* 0 = never, default 15 */
-    int clipboard_clear_sec;  /* 0 = never, default 30 */
-    int default_uri_match;    /* bw_uri_match_t used by URIs with no rule; default Domain */
+    int vault_timeout_min;           /* 0 = never (default: unlock once per desktop session) */
+    int clipboard_clear_sec;         /* 0 = never, default 30 */
+    bw_uri_match_t default_uri_match; /* used by URIs with no rule; default Domain */
 } bw_settings_t;
 
 /* Sites Bitwarden treats as one for "Base domain" matching (google.com, youtube.com, ...):
@@ -183,7 +183,7 @@ typedef struct {
     size_t cipher_count;
     bw_domain_group_t *equiv_domains;
     size_t equiv_domain_count;
-    int policy_uri_match;     /* organization "Default URI match detection" policy, -1 = none */
+    bw_uri_match_t policy_uri_match; /* organization "Default URI match detection" policy, BW_URI_MATCH_DEFAULT = none */
     bool unlocked;
 } bw_vault_t;
 

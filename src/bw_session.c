@@ -128,8 +128,10 @@ bool bw_session_refresh_token(bw_vault_t *v, const char *db_path, char *err_buf,
     }
     char *nat = NULL, *nrt = NULL;
     char rerr[256] = {0};
-    if (!bw_api_refresh_token(v->server_url, v->refresh_token, &nat, &nrt, rerr, sizeof(rerr))) {
-        if (strstr(rerr, "invalid_grant") != NULL) {
+    bw_refresh_status_t st = bw_api_refresh_token(v->server_url, v->refresh_token,
+                                                  &nat, &nrt, rerr, sizeof(rerr));
+    if (st != BW_REFRESH_OK) {
+        if (st == BW_REFRESH_INVALID_GRANT) {
             /* The server has ended this session (expired or revoked refresh token). As in
                the official clients, drop it for good, saved copy included, so it is never
                retried; the offline vault cache stays usable. */

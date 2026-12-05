@@ -66,11 +66,17 @@ bool bw_api_login_apikey(const char *server_url,
                          const char *device_id,
                          bw_login_resp_t *out_resp);
 
-bool bw_api_refresh_token(const char *server_url,
-                          const char *refresh_token,
-                          char **out_access_token,
-                          char **out_refresh_token,
-                          char *err_buf, size_t err_cap);
+typedef enum {
+    BW_REFRESH_OK = 0,
+    BW_REFRESH_ERR = 1,
+    BW_REFRESH_INVALID_GRANT = 2
+} bw_refresh_status_t;
+
+bw_refresh_status_t bw_api_refresh_token(const char *server_url,
+                                         const char *refresh_token,
+                                         char **out_access_token,
+                                         char **out_refresh_token,
+                                         char *err_buf, size_t err_cap);
 
 bool bw_api_sync(const char *server_url,
                  const char *access_token,

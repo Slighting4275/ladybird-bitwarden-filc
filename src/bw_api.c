@@ -469,19 +469,19 @@ bool bw_api_login_apikey(const char *server_url,
     return parsed;
 }
 
-bool bw_api_refresh_token(const char *server_url,
-                          const char *refresh_token,
-                          char **out_access_token,
-                          char **out_refresh_token,
-                          char *err_buf, size_t err_cap) {
-    if (!refresh_token || !out_access_token) return false;
+bw_refresh_status_t bw_api_refresh_token(const char *server_url,
+                                         const char *refresh_token,
+                                         char **out_access_token,
+                                         char **out_refresh_token,
+                                         char *err_buf, size_t err_cap) {
+    if (!refresh_token || !out_access_token) return BW_REFRESH_ERR;
     char api_base[512], id_base[512];
     bw_api_resolve_urls(server_url, api_base, sizeof(api_base), id_base, sizeof(id_base));
     char url[600];
     snprintf(url, sizeof(url), "%s/connect/token", id_base);
 
     CURL *esc_curl = curl_easy_init();
-    if (!esc_curl) return false;
+    if (!esc_curl) return BW_REFRESH_ERR;
     bw_strbuf_t form;
     bw_sb_init(&form);
     append_form_kv(esc_curl, &form, "grant_type", "refresh_token");
@@ -496,23 +496,32 @@ bool bw_api_refresh_token(const char *server_url,
     bw_sb_free(&form);
 
     if (!ok || resp.http_status < 200 || resp.http_status >= 300) {
+        bw_refresh_status_t st = BW_REFRESH_ERR;
+        if (ok && resp.body && resp.body_len > 0) {
+            bw_json_val_t *eroot = bw_json_parse(resp.body, resp.body_len);
+            if (eroot) {
+                const char *e = bw_json_as_str(bw_json_obj_get_ci(eroot, "error"));
+                if (e && strcmp(e, "invalid_grant") == 0) st = BW_REFRESH_INVALID_GRANT;
+                bw_json_free(eroot);
+            }
+        }
         if (err_buf) snprintf(err_buf, err_cap, "refresh HTTP %ld: %s",
                               resp.http_status, resp.error[0] ? resp.error : (resp.body ? resp.body : ""));
         bw_http_resp_free(&resp);
-        return false;
+        return st;
     }
 
     bw_json_val_t *root = bw_json_parse(resp.body, resp.body_len);
     bw_http_resp_free(&resp);
-    if (!root) return false;
+    if (!root) return BW_REFRESH_ERR;
 
     const char *at = bw_json_as_str(bw_json_obj_get_ci(root, "access_token"));
     const char *rt = bw_json_as_str(bw_json_obj_get_ci(root, "refresh_token"));
-    if (!at) { bw_json_free(root); return false; }
+    if (!at) { bw_json_free(root); return BW_REFRESH_ERR; }
     *out_access_token = bw_strdup(at);
     if (out_refresh_token && rt) *out_refresh_token = bw_strdup(rt);
     bw_json_free(root);
-    return true;
+    return BW_REFRESH_OK;
 }
 
 bool bw_api_sync(const char *server_url,

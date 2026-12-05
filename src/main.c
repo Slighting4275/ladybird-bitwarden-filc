@@ -717,6 +717,9 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    /* Harden every ladybird-bw process (no core dumps, no same-user ptrace) so any
+       command that holds the vault key in memory is undumpable. */
+    bw_keyhold_harden_process();
     curl_global_init(CURL_GLOBAL_DEFAULT);
     const char *cmd = (argc >= 2) ? argv[1] : "gui";
     char *default_db = bw_store_default_path();
@@ -769,7 +772,6 @@ int main(int argc, char **argv) {
         bw_vault_init(&vault);
         if (gopts.key_link) {
             /* Unlocked earlier in this desktop session: the watch daemon hands the key over. */
-            bw_keyhold_harden_process();
             fcntl(gopts.key_fd, F_SETFD, FD_CLOEXEC);
             bw_keyhold_rec_t rec;
             if (bw_keyhold_recv(gopts.key_fd, &rec, 2000) == 1 && rec.has_key) {

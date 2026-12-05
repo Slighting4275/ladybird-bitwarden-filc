@@ -13,10 +13,10 @@
 
 void bw_vault_init(bw_vault_t *v) {
     memset(v, 0, sizeof(*v));
-    v->settings.vault_timeout_min = 15;
+    v->settings.vault_timeout_min = 0;
     v->settings.clipboard_clear_sec = 30;
     v->settings.default_uri_match = BW_URI_MATCH_DOMAIN;
-    v->policy_uri_match = -1;
+    v->policy_uri_match = BW_URI_MATCH_DEFAULT;
 }
 
 static void free_cipher(bw_cipher_t *c) {
@@ -100,7 +100,7 @@ static void free_vault_collections(bw_vault_t *v) {
     free(v->equiv_domains);
     v->equiv_domains = NULL;
     v->equiv_domain_count = 0;
-    v->policy_uri_match = -1;
+    v->policy_uri_match = BW_URI_MATCH_DEFAULT;
 }
 
 /* One equivalent-domains group from a JSON array of domain strings. */
@@ -149,7 +149,7 @@ static void load_domain_settings(bw_vault_t *v, const bw_json_val_t *root) {
         if (!bw_json_as_bool(bw_json_obj_get_ci(pol, "enabled"), false)) continue;
         const bw_json_val_t *data = bw_json_obj_get_ci(pol, "data");
         int64_t m = bw_json_as_i64(bw_json_obj_get_ci(data, "uriMatchDetection"), -1);
-        if (m >= BW_URI_MATCH_DOMAIN && m <= BW_URI_MATCH_NEVER) v->policy_uri_match = (int)m;
+        if (m >= BW_URI_MATCH_DOMAIN && m <= BW_URI_MATCH_NEVER) v->policy_uri_match = (bw_uri_match_t)m;
     }
 }
 
@@ -661,7 +661,7 @@ static int uri_match_score_in(const bw_vault_t *v, const char *page_url, const c
     char pd[256], cd[256];
     if (!bw_psl_registrable_domain(cu.host, cd, sizeof(cd))) return 0;
     if (!bw_psl_registrable_domain(pu.host, pd, sizeof(pd))) return 0;
-    if (domain_match_blocked(cd, pu.host)) return 0;
+    if (domain_match_blocked(pd, pu.host) || domain_match_blocked(cd, pu.host)) return 0;
     if (strcmp(pd, cd) == 0) return 60;
     if (domains_equivalent(v, pd, cd)) return 55;
     return 0;
@@ -775,13 +775,18 @@ const char *bw_vault_folder_name(const bw_vault_t *v, const char *folder_id) {
    is page content and may name any other site ("Reddit - Wikipedia"). So only that last
    segment is compared, and only by whole words. Titles without a separator are matched
    only when they are the site name alone or the site name plus a sign-in phrase. */
-static void title_site_segment(const char *window_title, char *seg, size_t cap, bool *had_sep) {
-    char clean[512];
-    snprintf(clean, sizeof(clean), "%s", window_title);
-    size_t len = strlen(clean);
+void bw_strip_ladybird_title_suffix(const char *window_title, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    snprintf(out, cap, "%s", window_title ? window_title : "");
+    size_t len = strlen(out);
     const char *suf = " - Ladybird";
     size_t slen = strlen(suf);
-    if (len > slen && strcmp(clean + len - slen, suf) == 0) clean[len - slen] = '\0';
+    if (len > slen && strcmp(out + len - slen, suf) == 0) out[len - slen] = '\0';
+}
+
+static void title_site_segment(const char *window_title, char *seg, size_t cap, bool *had_sep) {
+    char clean[512];
+    bw_strip_ladybird_title_suffix(window_title, clean, sizeof(clean));
     static const char *SEPS[] = { " \xC2\xB7 ", " | ", " - ", " \xE2\x80\x94 ", " \xE2\x80\x93 ", " :: ", NULL };
     const char *start = clean; /* just past the rightmost separator, if any */
     for (size_t i = 0; SEPS[i]; i++) {

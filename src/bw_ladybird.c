@@ -1,6 +1,7 @@
 #include "bw_ladybird.h"
 #include "bw_crypto.h"
 #include "bw_json.h"
+#include "bw_vault.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -593,11 +594,7 @@ long bw_lb_pick_tab_for_title(const bw_browser_tab_t *tabs, size_t count,
     if (!x11_window_title || !x11_window_title[0]) return -1;
 
     char clean[512];
-    snprintf(clean, sizeof(clean), "%s", x11_window_title);
-    size_t clen = strlen(clean);
-    const char *suf = " - Ladybird";
-    size_t slen = strlen(suf);
-    if (clen > slen && strcmp(clean + clen - slen, suf) == 0) clean[clen - slen] = '\0';
+    bw_strip_ladybird_title_suffix(x11_window_title, clean, sizeof(clean));
 
     /* Tabs whose title is exactly the window's. Several are fine only if they are all on
        the same host (they would show the same logins); otherwise the shown tab is unknown. */

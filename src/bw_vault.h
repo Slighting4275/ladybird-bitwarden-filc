@@ -42,6 +42,9 @@ size_t bw_vault_match_url(const bw_vault_t *v,
                           const char *page_url,
                           bw_match_t **out_matches);
 
+/* Strip a trailing " - Ladybird" browser suffix from a window title into out. */
+void bw_strip_ladybird_title_suffix(const char *window_title, char *out, size_t cap);
+
 /* Logins for the page shown in a Ladybird window, judged from the window title alone
    (used only when the tab URL is unknown). */
 size_t bw_vault_match_title(const bw_vault_t *v,

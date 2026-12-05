@@ -422,24 +422,34 @@ static bool get_role(bw_atspi_t *a, const obj_t *o, char *out, size_t cap) {
     return get_string(a, o, "org.a11y.atspi.Accessible", "GetRoleName", NULL, NULL, out, cap);
 }
 
-static bool get_name(bw_atspi_t *a, const obj_t *o, char *out, size_t cap) {
+static bool get_prop(bw_atspi_t *a, const obj_t *o, const char *iface, const char *prop,
+                     const char *expected_sig, reply_t *out_r, rbuf_t *out_b) {
     wbuf_t args = {0};
-    w_str(&args, "org.a11y.atspi.Accessible");
-    w_str(&args, "Name");
-    reply_t r;
-    out[0] = '\0';
-    bool ok = !args.oom && call(a, o->bus, o->path, "org.freedesktop.DBus.Properties", "Get", "ss", &args, &r);
+    w_str(&args, iface);
+    w_str(&args, prop);
+    bool ok = !args.oom && call(a, o->bus, o->path, "org.freedesktop.DBus.Properties", "Get", "ss", &args, out_r);
     free(args.b);
     if (!ok) return false;
-    ok = false;
-    if (strcmp(r.sig, "v") == 0) {
-        rbuf_t b = body_of(&r);
+    if (strcmp(out_r->sig, "v") == 0) {
+        rbuf_t b = body_of(out_r);
         const char *vs = r_sig(&b);
-        if (!b.bad && strcmp(vs, "s") == 0) {
-            const char *s = r_str(&b);
-            if (!b.bad) { snprintf(out, cap, "%s", s); ok = true; }
+        if (!b.bad && strcmp(vs, expected_sig) == 0) {
+            *out_b = b;
+            return true;
         }
     }
+    reply_free(out_r);
+    return false;
+}
+
+static bool get_name(bw_atspi_t *a, const obj_t *o, char *out, size_t cap) {
+    reply_t r;
+    rbuf_t b;
+    out[0] = '\0';
+    if (!get_prop(a, o, "org.a11y.atspi.Accessible", "Name", "s", &r, &b)) return false;
+    const char *s = r_str(&b);
+    bool ok = !b.bad;
+    if (ok) snprintf(out, cap, "%s", s);
     reply_free(&r);
     return ok;
 }
@@ -462,23 +472,13 @@ static bool get_state(bw_atspi_t *a, const obj_t *o, uint64_t *bits) {
 }
 
 static bool get_char_count(bw_atspi_t *a, const obj_t *o, int32_t *count) {
-    wbuf_t args = {0};
-    w_str(&args, "org.a11y.atspi.Text");
-    w_str(&args, "CharacterCount");
     reply_t r;
+    rbuf_t b;
     *count = 0;
-    bool ok = !args.oom && call(a, o->bus, o->path, "org.freedesktop.DBus.Properties", "Get", "ss", &args, &r);
-    free(args.b);
-    if (!ok) return false;
-    ok = false;
-    if (strcmp(r.sig, "v") == 0) {
-        rbuf_t b = body_of(&r);
-        const char *vs = r_sig(&b);
-        if (!b.bad && strcmp(vs, "i") == 0) {
-            uint32_t v = r_u32(&b);
-            if (!b.bad) { *count = (int32_t)v; ok = true; }
-        }
-    }
+    if (!get_prop(a, o, "org.a11y.atspi.Text", "CharacterCount", "i", &r, &b)) return false;
+    uint32_t v = r_u32(&b);
+    bool ok = !b.bad;
+    if (ok) *count = (int32_t)v;
     reply_free(&r);
     return ok;
 }

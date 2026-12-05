@@ -836,7 +836,8 @@ static void test_api_crud_and_auth(void) {
 
     /* 2. Token refresh */
     char *new_at = NULL, *new_rt = NULL;
-    CHECK(bw_api_refresh_token(url, "old-rt", &new_at, &new_rt, err, sizeof(err)), "API refresh token");
+    CHECK(bw_api_refresh_token(url, "old-rt", &new_at, &new_rt, err, sizeof(err)) == BW_REFRESH_OK,
+          "API refresh token");
     CHECK(new_at && strcmp(new_at, "refreshed-jwt-999") == 0, "API refresh returned new access_token");
     CHECK(new_rt && strcmp(new_rt, "refreshed-rt-888") == 0, "API refresh returned new refresh_token");
     bw_free_secret(new_at); bw_free_secret(new_rt);
@@ -1068,6 +1069,13 @@ static void test_official_domain_matching(void) {
     CHECK(v.equiv_domain_count == 2, "equivalent domains: own + non-excluded global groups");
     CHECK(bw_vault_uri_match_score(&v, "https://www.youtube.com/", "https://accounts.google.com", BW_URI_MATCH_DEFAULT) > 0,
           "global equivalent: youtube.com matches a google.com login");
+    CHECK(bw_vault_uri_match_score(&v, "https://script.google.com/", "https://www.youtube.com", BW_URI_MATCH_DEFAULT) == 0,
+          "blacklist blocks script.google.com even for equivalent domain youtube.com");
+    CHECK(v.settings.vault_timeout_min == 0,
+          "default vault timeout is 0 (unlock once per desktop session)");
+    char stripped[128];
+    bw_strip_ladybird_title_suffix("GitHub - Ladybird", stripped, sizeof(stripped));
+    CHECK(strcmp(stripped, "GitHub") == 0, "strip Ladybird suffix helper");
     CHECK(bw_vault_uri_match_score(&v, "https://shop.example-shop.co.uk/", "https://example-shop.com", BW_URI_MATCH_DEFAULT) > 0,
           "account equivalent domains match");
     CHECK(bw_vault_uri_match_score(&v, "https://www.icloud.com/", "https://apple.com", BW_URI_MATCH_DEFAULT) == 0,
@@ -1093,7 +1101,7 @@ static void test_official_domain_matching(void) {
     const char *sync3 =
         "{\"ciphers\":[],\"folders\":[],"
         "\"policies\":[{\"type\":16,\"enabled\":false,\"data\":{\"uriMatchDetection\":3}}]}";
-    CHECK(bw_vault_load_sync_json(&v, sync3, err, sizeof(err)) && v.policy_uri_match == -1 && v.equiv_domain_count == 0,
+    CHECK(bw_vault_load_sync_json(&v, sync3, err, sizeof(err)) && v.policy_uri_match == BW_URI_MATCH_DEFAULT && v.equiv_domain_count == 0,
           "disabled policy ignored; resync replaces equivalent domains");
     bw_vault_free(&v);
 }

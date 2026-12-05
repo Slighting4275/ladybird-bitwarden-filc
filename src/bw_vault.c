@@ -64,6 +64,8 @@ static void free_cipher(bw_cipher_t *c) {
         bw_free_secret(c->fields[i].value);
     }
     free(c->fields);
+    free(c->key_enc);
+    bw_memzero(&c->item_key, sizeof(c->item_key));
     memset(c, 0, sizeof(*c));
 }
 
@@ -294,6 +296,26 @@ bool bw_vault_load_sync_json(bw_vault_t *v,
                 const char *org_id = bw_json_as_str(bw_json_obj_get_ci(cj, "organizationId"));
                 const bw_symkey_t *ckey = bw_vault_cipher_key(v, org_id);
                 bw_cipher_t *c = &v->ciphers[v->cipher_count];
+
+                /* An item with its own key: unwrap it with the user/org key, then decrypt
+                   every field with it. If it cannot be unwrapped the item stays locked
+                   rather than being read with the wrong key. */
+                const char *ikey = bw_json_as_str(bw_json_obj_get_ci(cj, "key"));
+                if (ikey && ikey[0]) {
+                    c->key_enc = bw_strdup(ikey);
+                    uint8_t *raw = NULL;
+                    size_t raw_len = 0;
+                    if (ckey && ckey->valid &&
+                        bw_decrypt_encstring_bytes(ikey, ckey, NULL, 0, &raw, &raw_len) &&
+                        raw_len == 2 * BW_KEY_LEN) {
+                        memcpy(c->item_key.enc_key, raw, BW_KEY_LEN);
+                        memcpy(c->item_key.mac_key, raw + BW_KEY_LEN, BW_KEY_LEN);
+                        c->item_key.has_mac_key = true;
+                        c->item_key.valid = true;
+                    }
+                    if (raw) { bw_memzero(raw, raw_len); free(raw); }
+                    ckey = c->item_key.valid ? &c->item_key : NULL;
+                }
 
                 const char *cid = bw_json_as_str(bw_json_obj_get_ci(cj, "id"));
                 const char *fid = bw_json_as_str(bw_json_obj_get_ci(cj, "folderId"));

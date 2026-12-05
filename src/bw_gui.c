@@ -2470,6 +2470,11 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                                 set_status(&g, "Missing organization key — cannot encrypt this item.", true, false);
                                 break;
                             }
+                            if (orig && orig->key_enc && !orig->item_key.valid) {
+                                /* Its fields could not be read; saving would erase them. */
+                                set_status(&g, "This item's key could not be read; it cannot be edited.", true, false);
+                                break;
+                            }
                             const char *use_uri = g.ed_uri;
                             const char *use_pass = g.ed_pass;
                             const char *use_totp = g.ed_totp;

@@ -299,6 +299,7 @@ typedef struct {
     char *protected_sym_key;
     char *sync_json;
     volatile int token_requests_with_device_type;
+    char last_put_body[8192];
 } mock_server_t;
 
 static void send_http(int fd, const char *status, const char *ctype, const char *body) {
@@ -360,6 +361,10 @@ static void *mock_server_thread(void *arg) {
                 send_http(cfd, "200 OK", "application/json", "{\"id\":\"created-1\"}");
             } else if (strncmp(req, "PUT /api/ciphers/", 17) == 0 && strstr(req, "/delete ")) {
                 send_http(cfd, "200 OK", "application/json", "{}");
+            } else if (strncmp(req, "PUT /api/ciphers/item-key-1 ", 28) == 0) {
+                const char *b = strstr(req, "\r\n\r\n");
+                snprintf(srv->last_put_body, sizeof(srv->last_put_body), "%s", b ? b + 4 : "");
+                send_http(cfd, "200 OK", "application/json", "{\"id\":\"item-key-1\"}");
             } else if (strncmp(req, "PUT /api/ciphers/", 17) == 0) {
                 bool preserved = strstr(req, "\"folderId\":\"fld-1\"") &&
                                  strstr(req, "\"reprompt\":1") &&
@@ -1006,6 +1011,96 @@ static void test_official_domain_matching(void) {
     bw_vault_free(&v);
 }
 
+/* Regression: logins missing on sites, Google included. The official clients give items
+   their own key ("cipher key encryption"): the cipher's "key" is that item key, wrapped
+   in the user or organization key, and every field is encrypted with it. Ignoring it left
+   such items nameless and without URIs, so they matched no site. Saving must keep it. */
+static void test_item_keys(void) {
+    bw_vault_t v;
+    bw_vault_init(&v);
+    bw_generate_symkey(&v.user_key);
+    v.unlocked = true;
+
+    bw_symkey_t ik;
+    bw_generate_symkey(&ik);
+    uint8_t raw_ik[2 * BW_KEY_LEN];
+    memcpy(raw_ik, ik.enc_key, BW_KEY_LEN);
+    memcpy(raw_ik + BW_KEY_LEN, ik.mac_key, BW_KEY_LEN);
+    char *wrapped = bw_encrypt_encstring_bytes(raw_ik, sizeof(raw_ik), &v.user_key);
+    char *n1 = bw_encrypt_encstring_str("Google", &ik);
+    char *u1 = bw_encrypt_encstring_str("someone@example.test", &ik);
+    char *p1 = bw_encrypt_encstring_str("pw-item-key", &ik);
+    char *r1 = bw_encrypt_encstring_str("https://accounts.google.com", &ik);
+    char *n2 = bw_encrypt_encstring_str("Old Google", &v.user_key);
+    char *r2 = bw_encrypt_encstring_str("google.com", &v.user_key);
+
+    bw_strbuf_t sj;
+    bw_sb_init(&sj);
+    bw_sb_append(&sj, "{\"folders\":[],\"ciphers\":[{\"id\":\"item-key-1\",\"type\":1,\"key\":");
+    bw_sb_append_json_str(&sj, wrapped);
+    bw_sb_append(&sj, ",\"name\":"); bw_sb_append_json_str(&sj, n1);
+    bw_sb_append(&sj, ",\"login\":{\"username\":"); bw_sb_append_json_str(&sj, u1);
+    bw_sb_append(&sj, ",\"password\":"); bw_sb_append_json_str(&sj, p1);
+    bw_sb_append(&sj, ",\"uris\":[{\"match\":null,\"uri\":"); bw_sb_append_json_str(&sj, r1);
+    bw_sb_append(&sj, "}]}},{\"id\":\"plain-1\",\"type\":1,\"key\":null,\"name\":"); bw_sb_append_json_str(&sj, n2);
+    bw_sb_append(&sj, ",\"login\":{\"uris\":[{\"match\":null,\"uri\":"); bw_sb_append_json_str(&sj, r2);
+    bw_sb_append(&sj, "}]}}]}");
+    char err[256] = {0};
+    CHECK(bw_vault_load_sync_json(&v, sj.buf, err, sizeof(err)) && v.cipher_count == 2,
+          "sync with an item-key cipher loads");
+    const bw_cipher_t *c = &v.ciphers[0];
+    CHECK(c->name && strcmp(c->name, "Google") == 0, "item-key cipher: name decrypts with its own key");
+    CHECK(c->username && strcmp(c->username, "someone@example.test") == 0 &&
+          c->password && strcmp(c->password, "pw-item-key") == 0, "item-key cipher: login fields decrypt");
+    bw_match_t *m = NULL;
+    size_t mc = bw_vault_match_url(&v, "https://mail.google.com/mail/u/0/#inbox", &m);
+    CHECK(mc == 2, "Gmail shows both Google logins (item-key and plain)");
+    free(m);
+
+    /* Edit keeps the item key: fields re-encrypted with it, and "key" sent back unchanged. */
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind(lfd, (struct sockaddr *)&addr, sizeof(addr));
+    listen(lfd, 4);
+    socklen_t alen = sizeof(addr);
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    static mock_server_t srv;
+    memset(&srv, 0, sizeof(srv));
+    srv.listen_fd = lfd;
+    srv.port = ntohs(addr.sin_port);
+    srv.protected_sym_key = "2.dummy|dummy|dummy";
+    srv.sync_json = "{}";
+    pthread_t th;
+    pthread_create(&th, NULL, mock_server_thread, &srv);
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d", srv.port);
+    bw_login_draft_t draft = { .name = "Google (edited)", .uri = "https://accounts.google.com",
+                               .username = c->username, .password = c->password };
+    CHECK(bw_api_update_login_cipher(url, "mock-jwt", &v.user_key, c, &draft, err, sizeof(err)),
+          "edit of an item-key cipher is sent");
+    srv.stop = 1;
+    pthread_join(th, NULL);
+    close(lfd);
+
+    bw_json_val_t *body = bw_json_parse_cstr(srv.last_put_body);
+    const char *sent_key = bw_json_as_str(bw_json_obj_get_ci(body, "key"));
+    CHECK(sent_key && strcmp(sent_key, wrapped) == 0, "edit sends the item key back unchanged");
+    const char *sent_name = bw_json_as_str(bw_json_obj_get_ci(body, "name"));
+    char *dn = sent_name ? bw_decrypt_encstring_str(sent_name, &ik, NULL, 0) : NULL;
+    CHECK(dn && strcmp(dn, "Google (edited)") == 0, "edited fields are encrypted with the item key");
+    free(dn);
+    bw_json_free(body);
+
+    bw_sb_free(&sj);
+    free(wrapped); free(n1); free(u1); free(p1); free(r1); free(n2); free(r2);
+    bw_vault_free(&v);
+}
+
 /* Regression: "Sync failed: session expired (refresh HTTP 400: invalid_grant)" left the
    dead session in place forever. Like the official clients, an invalid_grant on refresh
    ends the online session (tokens dropped and saved) and asks the user to log in again;
@@ -1080,6 +1175,7 @@ int main(void) {
     test_site_matching();
     test_official_domain_matching();
     test_session_expired();
+    test_item_keys();
     test_api_crud_and_auth();
     test_e2e_real_ladybird_webdriver();
     test_e2e_real_ladybird_devtools();

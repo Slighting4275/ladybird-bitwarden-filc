@@ -547,6 +547,10 @@ static char *build_login_cipher_json(const bw_symkey_t *user_key,
                                      const bw_cipher_t *orig,
                                      const bw_login_draft_t *draft) {
     if (!draft || !draft->name) return NULL;
+    /* An item with its own key keeps it: every field is encrypted with the item key and
+       the wrapped key goes back unchanged, so its attachments stay readable too. */
+    const bool item_keyed = orig && orig->key_enc && orig->item_key.valid;
+    if (item_keyed) user_key = &orig->item_key;
     char *enc_name = bw_encrypt_encstring_str(draft->name, user_key);
     char *enc_user = (draft->username && draft->username[0]) ? bw_encrypt_encstring_str(draft->username, user_key) : NULL;
     char *enc_pass = (draft->password && draft->password[0]) ? bw_encrypt_encstring_str(draft->password, user_key) : NULL;
@@ -562,6 +566,10 @@ static char *build_login_cipher_json(const bw_symkey_t *user_key,
     bw_sb_init(&body);
     bw_sb_append(&body, "{\"type\":1,\"name\":");
     bw_sb_append_json_str(&body, enc_name);
+    if (item_keyed) {
+        bw_sb_append(&body, ",\"key\":");
+        bw_sb_append_json_str(&body, orig->key_enc);
+    }
     if (orig && orig->folder_id && orig->folder_id[0]) {
         bw_sb_append(&body, ",\"folderId\":");
         bw_sb_append_json_str(&body, orig->folder_id);

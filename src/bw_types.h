@@ -144,6 +144,12 @@ typedef struct {
 
     bw_custom_field_t *fields;
     size_t field_count;
+
+    /* Item key ("cipher key encryption" in the official clients): the cipher's own key,
+       which encrypts all its fields. key_enc is the server's copy, wrapped in the user or
+       organization key, sent back unchanged on edit. NULL/invalid for older items. */
+    char *key_enc;
+    bw_symkey_t item_key;
 } bw_cipher_t;
 
 typedef struct {

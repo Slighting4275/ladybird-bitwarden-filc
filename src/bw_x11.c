@@ -211,6 +211,25 @@ static bool pop_queued_event(bw_x11_conn_t *c, uint8_t out[32]) {
     return true;
 }
 
+/* Discard a stray reply's payload through a fixed stack buffer, so the stream never
+   desyncs on allocation failure, and wipe it (it may hold clipboard contents). */
+static bool drain_reply_payload(bw_x11_conn_t *c, uint32_t words) {
+    size_t left = (size_t)words * 4;
+    uint8_t skip[512];
+    bool ok = true;
+    while (left > 0) {
+        size_t chunk = left < sizeof(skip) ? left : sizeof(skip);
+        if (!read_all(c->fd, skip, chunk)) {
+            c->closed = true;
+            ok = false;
+            break;
+        }
+        left -= chunk;
+    }
+    bw_memzero(skip, sizeof(skip));
+    return ok;
+}
+
 /* Strictly sequence-matched X11 reply waiter: ignores stale async errors so stream NEVER desyncs! */
 static bool wait_reply(bw_x11_conn_t *c, uint16_t expected_seq,
                        uint8_t rep[32], uint8_t **out_extra, size_t *out_extra_len) {
@@ -230,6 +249,7 @@ static bool wait_reply(bw_x11_conn_t *c, uint16_t expected_seq,
             if (bytes > 0) {
                 extra = malloc(bytes);
                 if (!extra || !read_all(c->fd, extra, bytes)) {
+                    if (extra) bw_memzero(extra, bytes);
                     free(extra);
                     c->closed = true;
                     return false;
@@ -240,11 +260,13 @@ static bool wait_reply(bw_x11_conn_t *c, uint16_t expected_seq,
                     *out_extra = extra;
                     if (out_extra_len) *out_extra_len = bytes;
                 } else {
+                    if (extra) bw_memzero(extra, bytes);
                     free(extra);
                 }
                 return true;
             }
             /* Stale reply for an earlier request — discard cleanly */
+            if (extra) bw_memzero(extra, bytes);
             free(extra);
         } else if (kind == 0) { /* Error */
             uint16_t eseq = rd16(rep + 2);
@@ -1070,11 +1092,7 @@ char *bw_x11_clipboard_get(bw_x11_conn_t *c, uint32_t requestor_win) {
             uint8_t *raw = get_property_raw(c, requestor_win, prop, 0 /* AnyPropertyType */, true, &len);
             return (char *)raw;
         } else if (ev[0] == 1) {
-            uint32_t words = rd32(ev + 4);
-            if (words > 0) {
-                uint8_t *skip = malloc((size_t)words * 4);
-                if (skip) { read_all(c->fd, skip, (size_t)words * 4); free(skip); }
-            }
+            if (!drain_reply_payload(c, rd32(ev + 4))) return NULL;
         } else if (ev[0] != 0) {
             queue_event(c, ev);
         }
@@ -1204,15 +1222,18 @@ static void drain_available_packets(bw_x11_conn_t *c) {
         uint8_t ev[32];
         if (!read_all(c->fd, ev, 32)) { c->closed = true; break; }
         if (ev[0] == 1) {
-            uint32_t words = rd32(ev + 4);
-            if (words > 0) {
-                uint8_t *skip = malloc((size_t)words * 4);
-                if (skip) { read_all(c->fd, skip, (size_t)words * 4); free(skip); }
-            }
+            if (!drain_reply_payload(c, rd32(ev + 4))) break;
         } else if (ev[0] != 0) {
             queue_event(c, ev);
         }
     }
+}
+
+static bool is_our_surface(bw_x11_surface_t **surfaces, size_t count, uint32_t win) {
+    for (size_t i = 0; i < count; i++) {
+        if (surfaces[i] && surfaces[i]->win_id == win) return true;
+    }
+    return false;
 }
 
 bool bw_x11_poll(bw_x11_conn_t *c,
@@ -1315,11 +1336,7 @@ bool bw_x11_poll(bw_x11_conn_t *c,
                 uint32_t ev_win = rd32(ev + 4);
                 uint32_t w = rd32(ev + 8);
                 if (watched_parent && ev_win == watched_parent && w != watched_parent) {
-                    bool is_ours = false;
-                    for (size_t i = 0; i < surface_count; i++) {
-                        if (surfaces[i] && surfaces[i]->win_id == w) is_ours = true;
-                    }
-                    if (!is_ours) {
+                    if (!is_our_surface(surfaces, surface_count, w)) {
                         out_ev->type = BW_EV_PARENT_SUBSTRUCT;
                         out_ev->window = w;
                         return true;
@@ -1340,11 +1357,7 @@ bool bw_x11_poll(bw_x11_conn_t *c,
                     return true;
                 }
                 if (watched_parent && ev_win == watched_parent && w != watched_parent) {
-                    bool is_ours = false;
-                    for (size_t i = 0; i < surface_count; i++) {
-                        if (surfaces[i] && surfaces[i]->win_id == w) is_ours = true;
-                    }
-                    if (!is_ours) {
+                    if (!is_our_surface(surfaces, surface_count, w)) {
                         out_ev->type = BW_EV_PARENT_SUBSTRUCT;
                         out_ev->window = w;
                         return true;

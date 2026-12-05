@@ -5,6 +5,7 @@
 #include "bw_types.h"
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #define BW_EXIT_USER_DETACH 42
 
@@ -21,6 +22,7 @@ typedef struct {
     bool start_collapsed;        /* Start as toolbar shield only until user clicks it */
     bool auto_attach_devtools;
     bool headless_smoke_frames;  /* For automated X11 smoke testing */
+    uint32_t *out_lb_xid;        /* Optional: receives the Ladybird window id attached to */
 } bw_gui_opts_t;
 
 int bw_gui_run(bw_vault_t *vault,

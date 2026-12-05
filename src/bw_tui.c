@@ -68,6 +68,16 @@ static void build_rows(const bw_vault_t *vault,
     *out_count = n;
 }
 
+/* Rebuild the visible rows after the query, tab or vault changed, back at the top. */
+static void refresh_rows(const bw_vault_t *vault, const char *tab_url, const char *query,
+                         tui_row_t **rows, size_t *row_count, size_t *selected, size_t *scroll_top) {
+    free(*rows);
+    *rows = NULL;
+    build_rows(vault, tab_url, query, rows, row_count);
+    *selected = 0;
+    *scroll_top = 0;
+}
+
 static void draw_bar(int y, int cols, int color_pair, const char *left, const char *right) {
     attron(COLOR_PAIR(color_pair) | A_BOLD);
     mvhline(y, 0, ' ', cols);
@@ -132,11 +142,8 @@ int bw_tui_run(bw_vault_t *vault,
                 free(active_tab.id); free(active_tab.title); free(active_tab.url);
                 active_tab = next_tab;
                 if (changed && !search_mode) {
-                    bw_memzero(status_msg, sizeof(status_msg));
-    free(rows);
-                    build_rows(vault, active_tab.url, query, &rows, &row_count);
-                    selected = 0;
-                    scroll_top = 0;
+                    status_msg[0] = '\0';
+                    refresh_rows(vault, active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
                 }
             }
             last_tab_poll = now;
@@ -278,33 +285,24 @@ int bw_tui_run(bw_vault_t *vault,
             if (ch == 27) { /* Esc */
                 search_mode = false;
                 query[0] = '\0';
-                bw_memzero(status_msg, sizeof(status_msg));
-    free(rows);
-                build_rows(vault, active_tab.url, query, &rows, &row_count);
-                selected = 0;
-                scroll_top = 0;
+                status_msg[0] = '\0';
+                refresh_rows(vault, active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
             } else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
                 search_mode = false;
             } else if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) {
                 size_t ql = strlen(query);
                 if (ql > 0) {
                     query[ql - 1] = '\0';
-                    bw_memzero(status_msg, sizeof(status_msg));
-    free(rows);
-                    build_rows(vault, active_tab.url, query, &rows, &row_count);
-                    selected = 0;
-                    scroll_top = 0;
+                    status_msg[0] = '\0';
+                    refresh_rows(vault, active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
                 }
             } else if (ch >= 32 && ch < 127) {
                 size_t ql = strlen(query);
                 if (ql + 1 < sizeof(query)) {
                     query[ql] = (char)ch;
                     query[ql + 1] = '\0';
-                    bw_memzero(status_msg, sizeof(status_msg));
-    free(rows);
-                    build_rows(vault, active_tab.url, query, &rows, &row_count);
-                    selected = 0;
-                    scroll_top = 0;
+                    status_msg[0] = '\0';
+                    refresh_rows(vault, active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
                 }
             }
             continue;
@@ -335,11 +333,8 @@ int bw_tui_run(bw_vault_t *vault,
                     if (bw_lb_get_active_tab(lb, &nt)) {
                         free(active_tab.id); free(active_tab.title); free(active_tab.url);
                         active_tab = nt;
-                        bw_memzero(status_msg, sizeof(status_msg));
-    free(rows);
-                        build_rows(vault, active_tab.url, query, &rows, &row_count);
-                        selected = 0;
-                        scroll_top = 0;
+                        status_msg[0] = '\0';
+                        refresh_rows(vault, active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
                         snprintf(status_msg, sizeof(status_msg), "Refreshed active Ladybird tab.");
                     } else {
                         snprintf(status_msg, sizeof(status_msg), "Tab refresh failed: %s", lb->last_error);
@@ -449,11 +444,8 @@ int bw_tui_run(bw_vault_t *vault,
             case 's':
                 if (on_sync && vault->unlocked) {
                     if (on_sync(vault, db_path, status_msg, sizeof(status_msg))) {
-                        bw_memzero(status_msg, sizeof(status_msg));
-    free(rows);
-                        build_rows(vault, active_tab.url, query, &rows, &row_count);
-                        selected = 0;
-                        scroll_top = 0;
+                        /* keep the sync result on_sync wrote into status_msg */
+                        refresh_rows(vault, active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
                     }
                 } else {
                     snprintf(status_msg, sizeof(status_msg), "Vault must be unlocked to sync.");
@@ -461,8 +453,7 @@ int bw_tui_run(bw_vault_t *vault,
                 break;
             case 'l':
                 bw_vault_lock(vault);
-                bw_memzero(status_msg, sizeof(status_msg));
-    free(rows);
+                free(rows);
                 rows = NULL;
                 row_count = 0;
                 selected = 0;

@@ -46,6 +46,15 @@ bool bw_api_login_password(const char *server_url,
                            const char *new_device_otp,
                            bw_login_resp_t *out_resp);
 
+/* Bitwarden two-step login providers. Only the ones answered by typing a code can be
+   completed here; Duo and WebAuthn need a browser flow this native client lacks. */
+const char *bw_2fa_provider_name(int provider);
+bool bw_2fa_provider_supported(int provider);
+
+/* Parse the server's comma-separated provider list, keeping only supported providers.
+   Returns how many were stored in out (at most cap). */
+size_t bw_2fa_parse_providers(const char *list, int *out, size_t cap);
+
 bool bw_api_send_email_2fa(const char *server_url,
                            const char *email,
                            const char *master_password_hash,

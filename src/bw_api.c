@@ -355,6 +355,40 @@ bool bw_api_login_password(const char *server_url,
     return parsed;
 }
 
+const char *bw_2fa_provider_name(int provider) {
+    switch (provider) {
+        case 0: return "Authenticator app";
+        case 1: return "Email";
+        case 2: return "Duo";
+        case 3: return "YubiKey OTP";
+        case 4: return "U2F";
+        case 6: return "Duo (organization)";
+        case 7: return "WebAuthn / passkey";
+        default: return "Unknown";
+    }
+}
+
+bool bw_2fa_provider_supported(int provider) {
+    return provider == 0 || provider == 1 || provider == 3;
+}
+
+size_t bw_2fa_parse_providers(const char *list, int *out, size_t cap) {
+    size_t n = 0;
+    const char *p = list;
+    while (p && *p && n < cap) {
+        while (*p == ' ') p++;
+        if (*p >= '0' && *p <= '9') {
+            int prov = atoi(p);
+            bool dup = false;
+            for (size_t i = 0; i < n; i++) dup = dup || out[i] == prov;
+            if (bw_2fa_provider_supported(prov) && !dup) out[n++] = prov;
+        }
+        p = strchr(p, ',');
+        if (p) p++;
+    }
+    return n;
+}
+
 bool bw_api_send_email_2fa(const char *server_url,
                            const char *email,
                            const char *master_password_hash,

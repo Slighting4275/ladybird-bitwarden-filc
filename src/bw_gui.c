@@ -1,5 +1,6 @@
 #include "bw_gui.h"
 #include "bw_api.h"
+#include "bw_session.h"
 #include "bw_crypto.h"
 #include "bw_font.h"
 #include "bw_json.h"
@@ -351,7 +352,7 @@ typedef struct {
 
     int mouse_x;
     int mouse_y;
-    int last_hover_id;
+    const rect_t *last_hover;
     bool dirty_popup;
     bool dirty_shield;
     bool quit;
@@ -452,6 +453,17 @@ static void focus_field(gui_state_t *g, focus_field_t f) {
     char *b = active_input_buf(g, &cap);
     g->cursor_pos = b ? strlen(b) : 0;
     g->dirty_popup = true;
+}
+
+/* Forget any half-finished 2FA / new-device challenge so it cannot leak into a
+   login for another account, server or login method. */
+static void reset_login_challenge(gui_state_t *g) {
+    g->need_tfa = false;
+    g->need_new_device_otp = false;
+    g->pending_device_id[0] = '\0';
+    g->tfa_provider_count = 0;
+    g->tfa_provider = 0;
+    bw_memzero(g->tfa_buf, sizeof(g->tfa_buf));
 }
 
 static void copy_with_autoclear(gui_state_t *g, bw_x11_conn_t *x11, uint32_t win_id,
@@ -625,39 +637,6 @@ static void rebuild_rows(gui_state_t *g, const bw_vault_t *vault) {
     g->dirty_shield = true;
 }
 
-static bool gui_persist_store(const bw_vault_t *v, const char *sync_json, const char *db_path) {
-    if (!db_path) return false;
-    bw_stored_account_t acct;
-    memset(&acct, 0, sizeof(acct));
-    /* Preserve existing sync_json_enc only when same account & server (e.g. settings update) */
-    if (!sync_json) {
-        bw_stored_account_t prev;
-        if (bw_store_load(db_path, &prev, NULL, 0)) {
-            const char *cur_srv = v->server_url ? v->server_url : BW_DEFAULT_SERVER;
-            const char *prev_srv = prev.server_url ? prev.server_url : BW_DEFAULT_SERVER;
-            if (prev.email && v->email && bw_streq_ci(prev.email, v->email) &&
-                bw_streq_ci(prev_srv, cur_srv)) {
-                acct.sync_json_enc = prev.sync_json_enc;
-                prev.sync_json_enc = NULL;
-            }
-            bw_stored_account_free(&prev);
-        }
-    }
-    acct.server_url = bw_strdup(v->server_url ? v->server_url : BW_DEFAULT_SERVER);
-    acct.email = bw_strdup(v->email);
-    acct.device_id = bw_strdup(v->device_id);
-    acct.protected_sym_key = bw_strdup(v->protected_sym_key);
-    acct.protected_private_key = v->protected_private_key ? bw_strdup(v->protected_private_key) : NULL;
-    acct.kdf = v->kdf;
-    acct.settings = v->settings;
-    if (v->access_token) acct.access_token_enc = bw_encrypt_encstring_str(v->access_token, &v->user_key);
-    if (v->refresh_token) acct.refresh_token_enc = bw_encrypt_encstring_str(v->refresh_token, &v->user_key);
-    if (sync_json) acct.sync_json_enc = bw_encrypt_encstring_str(sync_json, &v->user_key);
-    char err[128] = {0};
-    bool ok = bw_store_save(db_path, &acct, err, sizeof(err));
-    bw_stored_account_free(&acct);
-    return ok;
-}
 
 typedef struct {
     const char *label;
@@ -694,6 +673,29 @@ static size_t collect_identity_fields(const bw_cipher_t *sel, detail_kv_t out[18
             out[n].secret = all[i].sec;
             n++;
         }
+    }
+    return n;
+}
+
+#define DETAIL_KV_MAX 64
+
+/* Custom fields then notes, the extras every cipher type can carry. Linked fields point at
+   another field rather than holding a value, so they are skipped. */
+static size_t collect_extra_fields(const bw_cipher_t *sel, detail_kv_t *out, size_t cap) {
+    size_t n = 0;
+    for (size_t i = 0; i < sel->field_count && n < cap; i++) {
+        const bw_custom_field_t *f = &sel->fields[i];
+        if (f->type == BW_FIELD_LINKED || !f->value || !f->value[0]) continue;
+        out[n].label = (f->name && f->name[0]) ? f->name : "Field";
+        out[n].value = f->value;
+        out[n].secret = (f->type == BW_FIELD_HIDDEN);
+        n++;
+    }
+    if (sel->notes && sel->notes[0] && n < cap) {
+        out[n].label = "Notes";
+        out[n].value = sel->notes;
+        out[n].secret = false;
+        n++;
     }
     return n;
 }
@@ -962,7 +964,7 @@ static void draw_popup(bw_x11_surface_t *s, gui_state_t *g, const bw_vault_t *va
                     int px = ix + 135;
                     for (size_t pi = 0; pi < g->tfa_provider_count && pi < 4; pi++) {
                         int pr = g->tfa_providers[pi];
-                        const char *pl = (pr == 0) ? "Auth" : (pr == 1) ? "Email" : (pr == 2) ? "Duo" : "Key";
+                        const char *pl = (pr == 0) ? "App" : (pr == 1) ? "Email" : "YubiKey";
                         g->r_tfa_prov[pi] = (rect_t){ px, cy - 3, 46, 18 };
                         draw_btn(&c, g->r_tfa_prov[pi], pl,
                                  g->tfa_provider == pr ? COL_BTN_PRI : COL_BTN_SEC, COL_BTN_PRI_HOV,
@@ -1337,6 +1339,35 @@ static void draw_popup(bw_x11_surface_t *s, gui_state_t *g, const bw_vault_t *va
                          sel->card_exp_year ? sel->card_exp_year : "----",
                          !sel->card_code ? "---" : (g->show_pass ? sel->card_code : "***"));
                 draw_text(&c, false, 12, dx, dy + 68, line, COL_TEXT_BLUE, dw);
+
+                /* Custom fields + notes, one per page; click the line to copy it. */
+                detail_kv_t extras[DETAIL_KV_MAX];
+                size_t exn = collect_extra_fields(sel, extras, DETAIL_KV_MAX);
+                if (exn > 0) {
+                    g->detail_page_count = exn;
+                    if (g->detail_page >= exn) g->detail_page = 0;
+                    int row_w = exn > 1 ? dw - 52 : dw;
+                    if (exn > 1) {
+                        g->r_btn_d_prev = (rect_t){ dcard.x + dcard.w - 54, dy + 84, 22, 18 };
+                        g->r_btn_d_next = (rect_t){ dcard.x + dcard.w - 30, dy + 84, 22, 18 };
+                        draw_btn(&c, g->r_btn_d_prev, "<", COL_BTN_SEC, COL_BTN_SEC_HOV, g->mouse_x, g->mouse_y, COL_TEXT, false, 11);
+                        draw_btn(&c, g->r_btn_d_next, ">", COL_BTN_SEC, COL_BTN_SEC_HOV, g->mouse_x, g->mouse_y, COL_TEXT, false, 11);
+                    }
+                    const detail_kv_t *kv = &extras[g->detail_page];
+                    g->r_d_line[0] = (rect_t){ dx, dy + 83, row_w, 19 };
+                    g->d_line_val[0] = kv->value;
+                    g->d_line_lbl[0] = kv->label;
+                    bool hov = pt_in(g->mouse_x, g->mouse_y, g->r_d_line[0]);
+                    if (hov) fill_rrect_aa(&c, g->r_d_line[0], 4.0f, COL_CARD_HOVER);
+                    if (exn > 1) {
+                        snprintf(line, sizeof(line), "%zu/%zu %s: %s", g->detail_page + 1, exn, kv->label,
+                                 (kv->secret && !g->show_pass) ? "********" : kv->value);
+                    } else {
+                        snprintf(line, sizeof(line), "%s: %s", kv->label,
+                                 (kv->secret && !g->show_pass) ? "********" : kv->value);
+                    }
+                    draw_text(&c, false, 11, dx + 2, dy + 86, line, hov ? COL_TEXT : COL_TEXT_MUTED, row_w - 4);
+                }
                 bw_memzero(line, sizeof(line));
                 bw_memzero(masked_num, sizeof(masked_num));
 
@@ -1350,8 +1381,9 @@ static void draw_popup(bw_x11_surface_t *s, gui_state_t *g, const bw_vault_t *va
                 draw_btn(&c, g->r_btn_d_act[2], "Copy Exp",  COL_BTN_SEC, COL_BTN_SEC_HOV, g->mouse_x, g->mouse_y, COL_TEXT, false, 11);
                 draw_btn(&c, g->r_btn_d_act[3], "Copy Name", COL_BTN_SEC, COL_BTN_SEC_HOV, g->mouse_x, g->mouse_y, COL_TEXT, false, 11);
             } else if (sel->type == BW_CIPHER_IDENTITY) {
-                detail_kv_t kvs[18];
+                detail_kv_t kvs[DETAIL_KV_MAX];
                 size_t kvn = collect_identity_fields(sel, kvs);
+                kvn += collect_extra_fields(sel, kvs + kvn, DETAIL_KV_MAX - kvn);
                 size_t pages = kvn > 0 ? (kvn + 3) / 4 : 1;
                 g->detail_page_count = pages;
                 if (g->detail_page >= pages) g->detail_page = 0;
@@ -1563,55 +1595,13 @@ static void draw_popup(bw_x11_surface_t *s, gui_state_t *g, const bw_vault_t *va
     bw_x11_surface_present(s);
 }
 
-static bool gui_refresh_access_token(bw_vault_t *vault, const char *db_path, char *err_buf, size_t err_cap) {
-    if (!vault || !vault->refresh_token) return false;
-    char *nat = NULL, *nrt = NULL;
-    if (!bw_api_refresh_token(vault->server_url, vault->refresh_token, &nat, &nrt, err_buf, err_cap)) {
-        return false;
-    }
-    bw_free_secret(vault->access_token);
-    vault->access_token = nat;
-    if (nrt) {
-        bw_free_secret(vault->refresh_token);
-        vault->refresh_token = nrt;
-    }
-    /* Persist rotated refresh_token immediately so a subsequent network failure never invalidates it */
-    if (db_path && vault->unlocked) gui_persist_store(vault, NULL, db_path);
-    return true;
-}
 
 static bool gui_sync_vault(gui_state_t *g, bw_vault_t *vault, const char *db_path) {
-    if (!vault->unlocked || !vault->access_token) {
-        set_status(g, "Vault must be unlocked to sync.", true, false);
-        return false;
-    }
-    char *sync_json = NULL;
-    char err[256] = {0};
-    if (!bw_api_sync(vault->server_url, vault->access_token, &sync_json, err, sizeof(err))) {
-        if (strstr(err, "HTTP 401") != NULL) {
-            char rerr[128] = {0};
-            if (gui_refresh_access_token(vault, db_path, rerr, sizeof(rerr))) {
-                err[0] = '\0';
-                bw_api_sync(vault->server_url, vault->access_token, &sync_json, err, sizeof(err));
-            }
-        }
-    }
-    if (!sync_json) {
-        set_status(g, err[0] ? err : "Vault sync failed.", true, false);
-        return false;
-    }
-    if (!bw_vault_load_sync_json(vault, sync_json, err, sizeof(err))) {
-        bw_free_secret(sync_json);
-        set_status(g, err, true, false);
-        return false;
-    }
-    gui_persist_store(vault, sync_json, db_path);
-    bw_free_secret(sync_json);
-    rebuild_rows(g, vault);
-    char okmsg[160];
-    snprintf(okmsg, sizeof(okmsg), "Synced %zu vault items.", vault->cipher_count);
-    set_status(g, okmsg, false, true);
-    return true;
+    char msg[256] = {0};
+    bool ok = bw_session_sync(vault, db_path, msg, sizeof(msg));
+    if (ok) rebuild_rows(g, vault);
+    set_status(g, msg, !ok, ok);
+    return ok;
 }
 
 static void gui_trigger_email_2fa(gui_state_t *g) {
@@ -1698,19 +1688,34 @@ static void gui_attempt_login(gui_state_t *g, bw_vault_t *vault, const bw_lb_con
     if (!ok) {
         free(dev_id);
         if (lresp.two_factor_required) {
+            bool retry = g->need_tfa; /* already on the 2FA step: the code was wrong */
+            int chosen = g->tfa_provider;
             g->need_tfa = true;
             g->need_new_device_otp = false;
-            g->tfa_provider_count = 0;
-            const char *pp = lresp.two_factor_providers;
-            while (pp && *pp && g->tfa_provider_count < 4) {
-                g->tfa_providers[g->tfa_provider_count++] = atoi(pp);
-                pp = strchr(pp, ',');
-                if (pp) pp++;
+            g->tfa_provider_count = bw_2fa_parse_providers(lresp.two_factor_providers, g->tfa_providers, 4);
+            if (g->tfa_provider_count == 0) {
+                g->need_tfa = false;
+                set_status(g, "This account only offers Duo/WebAuthn two-step login, which needs a web "
+                              "browser. Enable an authenticator app or email code in Bitwarden.", true, false);
+                bw_login_resp_free(&lresp);
+                return;
             }
-            g->tfa_provider = g->tfa_provider_count > 0 ? g->tfa_providers[0] : 0;
+            /* Keep the provider the user picked if the server still offers it. */
+            bool chosen_offered = false;
+            for (size_t i = 0; i < g->tfa_provider_count; i++) {
+                if (g->tfa_providers[i] == chosen) chosen_offered = true;
+            }
+            g->tfa_provider = (retry && chosen_offered) ? chosen
+                              : (g->tfa_provider_count > 0 ? g->tfa_providers[0] : 0);
+            bw_memzero(g->tfa_buf, sizeof(g->tfa_buf));
             focus_field(g, FIELD_2FA);
-            set_status(g, lresp.error, false, false);
-            if (g->tfa_provider == 1) gui_trigger_email_2fa(g);
+            char tmsg[160];
+            snprintf(tmsg, sizeof(tmsg), "%s Enter the code from: %s.",
+                     retry ? "That code was not accepted." : "Two-step login required.",
+                     bw_2fa_provider_name(g->tfa_provider));
+            set_status(g, tmsg, retry, false);
+            /* Send the email code only on entering 2FA; the user can re-pick Email to resend. */
+            if (!retry && g->tfa_provider == 1) gui_trigger_email_2fa(g);
         } else if (lresp.new_device_otp_required) {
             g->need_new_device_otp = true;
             g->need_tfa = false;
@@ -1754,7 +1759,7 @@ static void gui_attempt_login(gui_state_t *g, bw_vault_t *vault, const bw_lb_con
     focus_field(g, FIELD_NONE);
     g->dirty_shield = true;
     /* Persist authenticated account immediately so a transient sync error never drops login */
-    gui_persist_store(vault, NULL, opts->db_path);
+    bw_session_persist(vault, NULL, opts->db_path, NULL, 0);
     gui_sync_vault(g, vault, opts->db_path);
     if (g->tab_match_count == 0) {
         g->nav = NAV_VAULT;
@@ -1772,42 +1777,20 @@ static void gui_attempt_unlock(gui_state_t *g, bw_vault_t *vault, const bw_lb_co
     set_status(g, "Unlocking vault...", false, false);
     draw_popup(popup, g, vault, lb, x11);
 
-    bw_stored_account_t acct;
     char err[256] = {0};
-    if (!bw_store_load(opts->db_path, &acct, err, sizeof(err))) {
+    bw_stored_account_t probe;
+    if (!bw_store_load(opts->db_path, &probe, err, sizeof(err))) {
         g->screen = SCREEN_LOGIN;
         focus_field(g, FIELD_EMAIL);
         set_status(g, err, true, false);
         return;
     }
-    if (!bw_vault_unlock_with_password(vault, g->pass_buf, acct.email, &acct.kdf,
-                                       acct.protected_sym_key, acct.protected_private_key,
-                                       NULL, err, sizeof(err))) {
-        bw_stored_account_free(&acct);
+    bw_stored_account_free(&probe);
+    if (!bw_session_unlock(vault, opts->db_path, g->pass_buf, err, sizeof(err))) {
         set_status(g, err, true, false);
         return;
     }
     bw_memzero(g->pass_buf, sizeof(g->pass_buf));
-
-    free(vault->server_url); vault->server_url = bw_strdup(acct.server_url ? acct.server_url : BW_DEFAULT_SERVER);
-    free(vault->email); vault->email = bw_strdup(acct.email);
-    free(vault->device_id); vault->device_id = bw_strdup(acct.device_id);
-    free(vault->protected_sym_key); vault->protected_sym_key = bw_strdup(acct.protected_sym_key);
-    free(vault->protected_private_key);
-    vault->protected_private_key = acct.protected_private_key ? bw_strdup(acct.protected_private_key) : NULL;
-    vault->kdf = acct.kdf;
-    vault->settings = acct.settings;
-
-    if (acct.access_token_enc) vault->access_token = bw_decrypt_encstring_str(acct.access_token_enc, &vault->user_key, NULL, 0);
-    if (acct.refresh_token_enc) vault->refresh_token = bw_decrypt_encstring_str(acct.refresh_token_enc, &vault->user_key, NULL, 0);
-    if (acct.sync_json_enc) {
-        char *sj = bw_decrypt_encstring_str(acct.sync_json_enc, &vault->user_key, NULL, 0);
-        if (sj) {
-            bw_vault_load_sync_json(vault, sj, err, sizeof(err));
-            bw_free_secret(sj);
-        }
-    }
-    bw_stored_account_free(&acct);
 
     g->screen = SCREEN_MAIN;
     g->nav = NAV_TAB;
@@ -1841,13 +1824,7 @@ static void toggle_popup(gui_state_t *g, bw_x11_conn_t *x11, bw_x11_surface_t *p
 }
 
 static void open_new_login_editor(gui_state_t *g, size_t orig_idx, const bw_cipher_t *existing) {
-    bw_memzero(g->ed_cipher_id, sizeof(g->ed_cipher_id));
-    bw_memzero(g->ed_name, sizeof(g->ed_name));
-    bw_memzero(g->ed_uri, sizeof(g->ed_uri));
-    bw_memzero(g->ed_user, sizeof(g->ed_user));
-    bw_memzero(g->ed_pass, sizeof(g->ed_pass));
-    bw_memzero(g->ed_totp, sizeof(g->ed_totp));
-    bw_memzero(g->ed_notes, sizeof(g->ed_notes));
+    wipe_editor_secrets(g);
 
     g->ed_uri_trunc = g->ed_pass_trunc = g->ed_totp_trunc = g->ed_notes_trunc = false;
     if (existing) {
@@ -2004,57 +1981,62 @@ static void position_embedded_surfaces(const gui_state_t *g, bw_x11_surface_t *s
 }
 
 /* Compute an integer hover zone ID so MotionNotify only repaints when hover actually changes */
-static int compute_hover_id(const gui_state_t *g, int mx, int my) {
-    if (pt_in(mx, my, g->r_hdr_close)) return 1;
-    if (pt_in(mx, my, g->r_hdr_lock)) return 2;
-    if (pt_in(mx, my, g->r_hdr_sync)) return 3;
-    if (pt_in(mx, my, g->r_hdr_add)) return 4;
-    for (int i = 0; i < 4; i++) if (pt_in(mx, my, g->r_nav[i])) return 10 + i;
+/* The clickable rectangle under the pointer, or NULL. Its address identifies the target,
+   so a change of hover target (and the redraw it needs) is a pointer comparison. */
+static const rect_t *hovered_rect(const gui_state_t *g, int mx, int my) {
+    if (pt_in(mx, my, g->r_hdr_close)) return &g->r_hdr_close;
+    if (pt_in(mx, my, g->r_hdr_lock)) return &g->r_hdr_lock;
+    if (pt_in(mx, my, g->r_hdr_sync)) return &g->r_hdr_sync;
+    if (pt_in(mx, my, g->r_hdr_add)) return &g->r_hdr_add;
+    for (int i = 0; i < 4; i++) if (pt_in(mx, my, g->r_nav[i])) return &g->r_nav[i];
     if (g->screen == SCREEN_LOGIN || g->screen == SCREEN_UNLOCK) {
-        if (pt_in(mx, my, g->r_btn_submit)) return 20;
-        if (pt_in(mx, my, g->r_btn_switch)) return 21;
-        if (pt_in(mx, my, g->r_show_pw)) return 22;
-        if (pt_in(mx, my, g->r_preset_us)) return 23;
-        if (pt_in(mx, my, g->r_preset_eu)) return 24;
-        if (pt_in(mx, my, g->r_preset_local)) return 25;
-        if (pt_in(mx, my, g->r_login_tab_pw)) return 26;
-        if (pt_in(mx, my, g->r_login_tab_api)) return 27;
-        return 0;
+        if (pt_in(mx, my, g->r_btn_submit)) return &g->r_btn_submit;
+        if (pt_in(mx, my, g->r_btn_switch)) return &g->r_btn_switch;
+        if (pt_in(mx, my, g->r_show_pw)) return &g->r_show_pw;
+        if (pt_in(mx, my, g->r_preset_us)) return &g->r_preset_us;
+        if (pt_in(mx, my, g->r_preset_eu)) return &g->r_preset_eu;
+        if (pt_in(mx, my, g->r_preset_local)) return &g->r_preset_local;
+        if (pt_in(mx, my, g->r_login_tab_pw)) return &g->r_login_tab_pw;
+        if (pt_in(mx, my, g->r_login_tab_api)) return &g->r_login_tab_api;
+        return NULL;
     }
     if (g->screen == SCREEN_EDITOR) {
-        if (pt_in(mx, my, g->r_ed_gen)) return 30;
-        if (pt_in(mx, my, g->r_ed_save)) return 31;
-        if (pt_in(mx, my, g->r_ed_cancel)) return 32;
-        return 0;
+        if (pt_in(mx, my, g->r_ed_gen)) return &g->r_ed_gen;
+        if (pt_in(mx, my, g->r_ed_save)) return &g->r_ed_save;
+        if (pt_in(mx, my, g->r_ed_cancel)) return &g->r_ed_cancel;
+        return NULL;
     }
     if (g->nav == NAV_TAB || g->nav == NAV_VAULT) {
-        if (pt_in(mx, my, g->r_btn_refresh)) return 40;
-        for (int i = 0; i < 6; i++) if (pt_in(mx, my, g->r_filter[i])) return 50 + i;
+        if (pt_in(mx, my, g->r_btn_refresh)) return &g->r_btn_refresh;
+        for (int i = 0; i < 6; i++) if (pt_in(mx, my, g->r_filter[i])) return &g->r_filter[i];
         for (size_t i = 0; i < g->r_row_visible_count; i++) {
-            if (pt_in(mx, my, g->r_row_fill_rects[i])) return 100 + (int)i;
-            if (pt_in(mx, my, g->r_row_rects[i])) return 200 + (int)i;
+            if (pt_in(mx, my, g->r_row_fill_rects[i])) return &g->r_row_fill_rects[i];
+            if (pt_in(mx, my, g->r_row_rects[i])) return &g->r_row_rects[i];
         }
-        if (pt_in(mx, my, g->r_btn_d_show)) return 60;
-        if (pt_in(mx, my, g->r_btn_d_edit)) return 61;
-        if (pt_in(mx, my, g->r_btn_d_del)) return 62;
-        for (int i = 0; i < 6; i++) if (pt_in(mx, my, g->r_btn_d_act[i])) return 70 + i;
+        if (pt_in(mx, my, g->r_btn_d_show)) return &g->r_btn_d_show;
+        if (pt_in(mx, my, g->r_btn_d_prev)) return &g->r_btn_d_prev;
+        if (pt_in(mx, my, g->r_btn_d_next)) return &g->r_btn_d_next;
+        for (int i = 0; i < 4; i++) if (pt_in(mx, my, g->r_d_line[i])) return &g->r_d_line[i];
+        if (pt_in(mx, my, g->r_btn_d_edit)) return &g->r_btn_d_edit;
+        if (pt_in(mx, my, g->r_btn_d_del)) return &g->r_btn_d_del;
+        for (int i = 0; i < 6; i++) if (pt_in(mx, my, g->r_btn_d_act[i])) return &g->r_btn_d_act[i];
     } else if (g->nav == NAV_GENERATOR) {
-        if (pt_in(mx, my, g->r_gen_tab_pw)) return 80;
-        if (pt_in(mx, my, g->r_gen_tab_pp)) return 81;
-        if (pt_in(mx, my, g->r_gen_copy)) return 82;
-        if (pt_in(mx, my, g->r_gen_regen)) return 83;
-        if (pt_in(mx, my, g->r_gen_minus)) return 84;
-        if (pt_in(mx, my, g->r_gen_plus)) return 85;
-        for (int i = 0; i < 4; i++) if (pt_in(mx, my, g->r_gen_opt[i])) return 86 + i;
-        for (int i = 0; i < GEN_HIST_MAX; i++) if (pt_in(mx, my, g->r_gen_hist[i])) return 90 + i;
+        if (pt_in(mx, my, g->r_gen_tab_pw)) return &g->r_gen_tab_pw;
+        if (pt_in(mx, my, g->r_gen_tab_pp)) return &g->r_gen_tab_pp;
+        if (pt_in(mx, my, g->r_gen_copy)) return &g->r_gen_copy;
+        if (pt_in(mx, my, g->r_gen_regen)) return &g->r_gen_regen;
+        if (pt_in(mx, my, g->r_gen_minus)) return &g->r_gen_minus;
+        if (pt_in(mx, my, g->r_gen_plus)) return &g->r_gen_plus;
+        for (int i = 0; i < 4; i++) if (pt_in(mx, my, g->r_gen_opt[i])) return &g->r_gen_opt[i];
+        for (int i = 0; i < GEN_HIST_MAX; i++) if (pt_in(mx, my, g->r_gen_hist[i])) return &g->r_gen_hist[i];
     } else if (g->nav == NAV_SETTINGS) {
-        for (int i = 0; i < 6; i++) if (pt_in(mx, my, g->r_set_lock[i])) return 300 + i;
-        for (int i = 0; i < 4; i++) if (pt_in(mx, my, g->r_set_clip[i])) return 310 + i;
-        if (pt_in(mx, my, g->r_set_sync)) return 320;
-        if (pt_in(mx, my, g->r_set_lock_now)) return 321;
-        if (pt_in(mx, my, g->r_set_logout)) return 322;
+        for (int i = 0; i < 6; i++) if (pt_in(mx, my, g->r_set_lock[i])) return &g->r_set_lock[i];
+        for (int i = 0; i < 4; i++) if (pt_in(mx, my, g->r_set_clip[i])) return &g->r_set_clip[i];
+        if (pt_in(mx, my, g->r_set_sync)) return &g->r_set_sync;
+        if (pt_in(mx, my, g->r_set_lock_now)) return &g->r_set_lock_now;
+        if (pt_in(mx, my, g->r_set_logout)) return &g->r_set_logout;
     }
-    return 0;
+    return NULL;
 }
 
 static void lock_now(gui_state_t *g, bw_vault_t *vault, bw_x11_conn_t *x11, const char *reason) {
@@ -2219,6 +2201,10 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
     bw_x11_surface_t *surfs[2] = { popup, shield };
     size_t surf_cnt = shield ? 2 : 1;
 
+    /* The item shown in the detail pane, as a cipher index (SIZE_MAX = none). A change of
+       item from any path (keys, wheel, click, search) resets its page and delete confirm. */
+    size_t shown_cipher = SIZE_MAX;
+
     while (!g.quit) {
         if (g_gui_sigusr1) {
             g.user_detached = true;
@@ -2264,6 +2250,14 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                     g.dirty_popup = true;
                 }
             }
+        }
+
+        size_t now_cipher = (g.selected < g.row_count) ? g.rows[g.selected].cipher_idx : SIZE_MAX;
+        if (now_cipher != shown_cipher) {
+            shown_cipher = now_cipher;
+            g.detail_page = 0;
+            g.confirm_del = false;
+            g.dirty_popup = true;
         }
 
         if (g.dirty_shield && shield) {
@@ -2332,9 +2326,9 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                 if (g.shield_hover) { g.shield_hover = false; g.dirty_shield = true; }
                 g.mouse_x = ev.x;
                 g.mouse_y = ev.y;
-                int hid = compute_hover_id(&g, ev.x, ev.y);
-                if (hid != g.last_hover_id) {
-                    g.last_hover_id = hid;
+                const rect_t *hov = hovered_rect(&g, ev.x, ev.y);
+                if (hov != g.last_hover) {
+                    g.last_hover = hov;
                     g.dirty_popup = true;
                 }
                 break;
@@ -2367,8 +2361,15 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                 }
 
                 if (g.screen == SCREEN_LOGIN) {
-                    if (pt_in(mx, my, g.r_login_tab_pw)) { g.login_apikey_mode = false; focus_field(&g, FIELD_EMAIL); }
-                    else if (pt_in(mx, my, g.r_login_tab_api)) { g.login_apikey_mode = true; focus_field(&g, FIELD_API_ID); }
+                    if (pt_in(mx, my, g.r_login_tab_pw)) {
+                        if (g.login_apikey_mode) reset_login_challenge(&g);
+                        g.login_apikey_mode = false;
+                        focus_field(&g, FIELD_EMAIL);
+                    } else if (pt_in(mx, my, g.r_login_tab_api)) {
+                        if (!g.login_apikey_mode) reset_login_challenge(&g);
+                        g.login_apikey_mode = true;
+                        focus_field(&g, FIELD_API_ID);
+                    }
                     else if (pt_in(mx, my, g.r_server)) focus_field(&g, FIELD_SERVER);
                     else if (pt_in(mx, my, g.r_email)) focus_field(&g, FIELD_EMAIL);
                     else if (pt_in(mx, my, g.r_pass)) focus_field(&g, FIELD_PASSWORD);
@@ -2398,6 +2399,7 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                     else if (pt_in(mx, my, g.r_btn_submit)) gui_attempt_unlock(&g, vault, lb, opts, popup, x11);
                     else if (pt_in(mx, my, g.r_btn_switch)) {
                         bw_memzero(g.pass_buf, sizeof(g.pass_buf));
+                        reset_login_challenge(&g);
                         g.screen = SCREEN_LOGIN;
                         focus_field(&g, FIELD_EMAIL);
                         set_status(&g, "Log in with another Bitwarden account.", false, false);
@@ -2469,7 +2471,7 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                                                              &draft, serr, sizeof(serr));
                             if (!ok && strstr(serr, "HTTP 401") != NULL) {
                                 char rerr[128] = {0};
-                                if (gui_refresh_access_token(vault, opts->db_path, rerr, sizeof(rerr))) {
+                                if (bw_session_refresh_token(vault, opts->db_path, rerr, sizeof(rerr))) {
                                     serr[0] = '\0';
                                     ok = is_edit
                                         ? bw_api_update_login_cipher(vault->server_url, vault->access_token, ckey,
@@ -2539,7 +2541,7 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                                        bw_api_soft_delete_cipher(vault->server_url, vault->access_token, sel->id, derr, sizeof(derr));
                             if (!dok && vault->access_token && strstr(derr, "HTTP 401") != NULL) {
                                 char rerr[128] = {0};
-                                if (gui_refresh_access_token(vault, opts->db_path, rerr, sizeof(rerr))) {
+                                if (bw_session_refresh_token(vault, opts->db_path, rerr, sizeof(rerr))) {
                                     derr[0] = '\0';
                                     dok = bw_api_soft_delete_cipher(vault->server_url, vault->access_token, sel->id, derr, sizeof(derr));
                                 }
@@ -2671,14 +2673,14 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                     for (int i = 0; i < 6; i++) {
                         if (pt_in(mx, my, g.r_set_lock[i])) {
                             vault->settings.vault_timeout_min = LOCK_MINS[i];
-                            gui_persist_store(vault, NULL, opts->db_path);
+                            bw_session_persist(vault, NULL, opts->db_path, NULL, 0);
                             set_status(&g, "Updated vault auto-lock timeout.", false, true);
                         }
                     }
                     for (int i = 0; i < 4; i++) {
                         if (pt_in(mx, my, g.r_set_clip[i])) {
                             vault->settings.clipboard_clear_sec = CLIP_SECS[i];
-                            gui_persist_store(vault, NULL, opts->db_path);
+                            bw_session_persist(vault, NULL, opts->db_path, NULL, 0);
                             set_status(&g, "Updated clipboard auto-clear timeout.", false, true);
                         }
                     }
@@ -2689,6 +2691,7 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                         bw_x11_clipboard_clear(x11);
                         wipe_gui_secrets(&g);
                         bw_store_clear(opts->db_path, NULL, 0);
+                        reset_login_challenge(&g);
                         rebuild_rows(&g, vault);
                         g.screen = SCREEN_LOGIN;
                         focus_field(&g, FIELD_EMAIL);
@@ -2802,6 +2805,7 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
     }
 
     int exit_rc = g.user_detached ? BW_EXIT_USER_DETACH : 0;
+    if (opts && opts->out_lb_xid) *opts->out_lb_xid = g.lb_xid;
     wipe_gui_secrets(&g);
     bw_x11_clipboard_clear(x11);
     free(g.rows);

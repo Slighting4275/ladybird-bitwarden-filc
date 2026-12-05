@@ -1,4 +1,5 @@
 #include "bw_api.h"
+#include "bw_session.h"
 #include "bw_crypto.h"
 #include "bw_gui.h"
 #include "bw_json.h"
@@ -60,6 +61,126 @@ static void stop_child_bounded(pid_t pid) {
     }
 }
 
+static char *state_file_path(const char *name) {
+    const char *xdg = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    bw_strbuf_t sb;
+    bw_sb_init(&sb);
+    if (xdg && xdg[0]) bw_sb_appendf(&sb, "%s/ladybird-bitwarden/%s", xdg, name);
+    else if (home && home[0]) bw_sb_appendf(&sb, "%s/.local/share/ladybird-bitwarden/%s", home, name);
+    else bw_sb_appendf(&sb, "./ladybird-bw.%s", name);
+    return sb.buf;
+}
+
+static char *pidfile_path(void) { return state_file_path("extension.pid"); }
+
+/* Window id of the Ladybird window the user last detached the extension from.
+   The watcher will not re-attach to that window until it closes. */
+static char *detach_marker_path(void) { return state_file_path("extension.detached"); }
+
+static bool write_number_file(const char *path, long value) {
+    char *copy = bw_strdup(path);
+    if (!copy) return false;
+    char *slash = strrchr(copy, '/');
+    if (slash) {
+        *slash = '\0';
+        if (mkdir(copy, 0700) != 0 && errno == ENOENT) {
+            mkdir_p(copy);
+            chmod(copy, 0700);
+        }
+    }
+    free(copy);
+    char tmp[1024];
+    snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", path, (long)getpid());
+    FILE *f = fopen(tmp, "w");
+    if (!f) return false;
+    fprintf(f, "%ld\n", value);
+    bool ok = (fclose(f) == 0);
+    if (ok) ok = (rename(tmp, path) == 0); /* atomic replace: readers never see a half-written file */
+    if (!ok) remove(tmp);
+    return ok;
+}
+
+static long read_number_file(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    long v = 0;
+    if (fscanf(f, "%ld", &v) != 1) v = 0;
+    fclose(f);
+    return v;
+}
+
+static bool pid_alive(pid_t pid) {
+    return pid > 1 && (kill(pid, 0) == 0 || errno == EPERM);
+}
+
+/* pid of a live extension instance other than `except`, or 0. */
+static pid_t live_pidfile_owner(pid_t except) {
+    char *pf = pidfile_path();
+    if (!pf) return 0;
+    pid_t pid = (pid_t)read_number_file(pf);
+    free(pf);
+    if (pid == except || pid == getpid() || !pid_alive(pid)) return 0;
+    return pid;
+}
+
+static void wait_for_exit(pid_t pid, int max_ms) {
+    for (int waited = 0; waited < max_ms && pid_alive(pid); waited += 20) usleep(20000);
+}
+
+/* Signal the running instance (used by `stop`): SIGUSR1 means user detach. */
+static void stop_existing_daemon(int sig) {
+    pid_t pid = live_pidfile_owner(0);
+    if (pid > 0) {
+        kill(pid, sig);
+        wait_for_exit(pid, 1500);
+    }
+}
+
+/* Become the one running instance. The pidfile names us before the old instance
+   is signalled, so the watcher never sees a gap in which to spawn a rival. */
+static void take_over_pidfile(void) {
+    char *pf = pidfile_path();
+    if (!pf) return;
+    pid_t old = (pid_t)read_number_file(pf);
+    write_number_file(pf, (long)getpid());
+    free(pf);
+    if (old != getpid() && pid_alive(old)) {
+        kill(old, SIGTERM);
+        wait_for_exit(old, 1500);
+    }
+}
+
+/* Remove the pidfile only if it still names us: a newer instance may own it now. */
+static void remove_pidfile(void) {
+    char *pf = pidfile_path();
+    if (!pf) return;
+    if ((pid_t)read_number_file(pf) == getpid()) remove(pf);
+    free(pf);
+}
+
+static void record_user_detach(uint32_t lb_xid) {
+    char *mp = detach_marker_path();
+    if (!mp) return;
+    if (lb_xid) write_number_file(mp, (long)lb_xid);
+    free(mp);
+}
+
+static uint32_t read_user_detach(void) {
+    char *mp = detach_marker_path();
+    if (!mp) return 0;
+    uint32_t xid = (uint32_t)read_number_file(mp);
+    free(mp);
+    return xid;
+}
+
+static void clear_user_detach(void) {
+    char *mp = detach_marker_path();
+    if (!mp) return;
+    remove(mp);
+    free(mp);
+}
+
 static int cmd_watch(const char *self_exe, const char *db_path) {
     signal(SIGTERM, on_watch_sig);
     signal(SIGINT, on_watch_sig);
@@ -103,9 +224,20 @@ static int cmd_watch(const char *self_exe, const char *db_path) {
                     found = false;
                 }
 
-                if (!found) detached_xid = 0;
+                if (!found) {
+                    if (detached_xid) clear_user_detach();
+                    detached_xid = 0;
+                } else {
+                    /* A detach made by any instance (ours or one started by hand) holds for that window. */
+                    uint32_t marked = read_user_detach();
+                    if (marked && marked == lb_xid) detached_xid = lb_xid;
+                    else if (marked) clear_user_detach(); /* stale: that window is gone */
+                }
 
-                if (found && child <= 0 && lb_xid != detached_xid) {
+                /* Another live instance (e.g. started by hand) owns the extension: leave it alone. */
+                bool other_owner = live_pidfile_owner(child > 0 ? child : 0) > 0;
+
+                if (found && child <= 0 && lb_xid != detached_xid && !other_owner) {
                     pid_t p = fork();
                     if (p == 0) {
                         if (x11) bw_x11_disconnect(x11);
@@ -251,87 +383,42 @@ static int cmd_uninstall(void) {
     return 0;
 }
 
-static char *pidfile_path(void) {
-    const char *xdg = getenv("XDG_DATA_HOME");
-    const char *home = getenv("HOME");
-    bw_strbuf_t sb;
-    bw_sb_init(&sb);
-    if (xdg && xdg[0]) bw_sb_appendf(&sb, "%s/ladybird-bitwarden/extension.pid", xdg);
-    else if (home && home[0]) bw_sb_appendf(&sb, "%s/.local/share/ladybird-bitwarden/extension.pid", home);
-    else bw_sb_append(&sb, "./ladybird-bw.pid");
-    return sb.buf;
-}
-
-static void stop_existing_daemon(int sig) {
-    char *pf = pidfile_path();
-    if (!pf) return;
-    FILE *f = fopen(pf, "r");
-    if (f) {
-        long pid = 0;
-        if (fscanf(f, "%ld", &pid) == 1 && pid > 1 && (pid_t)pid != getpid()) {
-            kill((pid_t)pid, sig);
-            usleep(180000);
-        }
-        fclose(f);
-        remove(pf);
-    }
-    free(pf);
-}
-
-static void write_pidfile(void) {
-    char *pf = pidfile_path();
-    if (!pf) return;
-    char *slash = strrchr(pf, '/');
-    if (slash) {
-        *slash = '\0';
-        mkdir(pf, 0700);
-        *slash = '/';
-    }
-    FILE *f = fopen(pf, "w");
-    if (f) {
-        fprintf(f, "%ld\n", (long)getpid());
-        fclose(f);
-    }
-    free(pf);
-}
-
-static void remove_pidfile(void) {
-    char *pf = pidfile_path();
-    if (pf) {
-        remove(pf);
-        free(pf);
-    }
-}
-
 /* Detach cleanly from controlling terminal so user can close terminal immediately.
    Parent prints status and exits 0; child continues as session leader. */
 static bool daemonize_if_requested(bool foreground) {
-    stop_existing_daemon(SIGTERM);
-    if (foreground) {
-        write_pidfile();
-        return true;
+    if (!foreground) {
+        pid_t pid = fork();
+        if (pid < 0) return false;
+        if (pid > 0) {
+            fprintf(stdout,
+                    "Bitwarden extension attached to Ladybird in background (pid %ld).\n"
+                    "You can close this terminal window.\n",
+                    (long)pid);
+            fflush(stdout);
+            _exit(0);
+        }
+        setsid();
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, STDIN_FILENO);
+            dup2(dn, STDOUT_FILENO);
+            dup2(dn, STDERR_FILENO);
+            if (dn > 2) close(dn);
+        }
+        signal(SIGHUP, SIG_IGN);
     }
-    pid_t pid = fork();
-    if (pid < 0) return false;
-    if (pid > 0) {
-        fprintf(stdout,
-                "Bitwarden extension attached to Ladybird in background (pid %ld).\n"
-                "You can close this terminal window.\n",
-                (long)pid);
-        fflush(stdout);
-        _exit(0);
-    }
-    setsid();
-    int dn = open("/dev/null", O_RDWR);
-    if (dn >= 0) {
-        dup2(dn, STDIN_FILENO);
-        dup2(dn, STDOUT_FILENO);
-        dup2(dn, STDERR_FILENO);
-        if (dn > 2) close(dn);
-    }
-    signal(SIGHUP, SIG_IGN);
-    write_pidfile();
+    take_over_pidfile();
     return true;
+}
+
+/* Run the GUI as the single extension instance and remember a user detach. */
+static int run_gui_instance(bw_vault_t *vault, bw_lb_conn_t *lb, bw_gui_opts_t *gopts) {
+    uint32_t lb_xid = 0;
+    gopts->out_lb_xid = &lb_xid;
+    int rc = bw_gui_run(vault, lb, gopts);
+    if (rc == BW_EXIT_USER_DETACH) record_user_detach(lb_xid);
+    remove_pidfile();
+    return rc;
 }
 
 static bool read_line_prompt(const char *prompt, bool secret, char *out, size_t cap) {
@@ -364,135 +451,32 @@ static bool read_line_prompt(const char *prompt, bool secret, char *out, size_t 
     return true;
 }
 
-static bool persist_vault_store(const bw_vault_t *v,
-                                const char *sync_json,
-                                const char *db_path,
-                                char *err_buf, size_t err_cap) {
-    bw_stored_account_t acct;
-    memset(&acct, 0, sizeof(acct));
-    acct.server_url = bw_strdup(v->server_url ? v->server_url : BW_DEFAULT_SERVER);
-    acct.email = bw_strdup(v->email);
-    acct.device_id = bw_strdup(v->device_id);
-    acct.protected_sym_key = bw_strdup(v->protected_sym_key);
-    acct.protected_private_key = v->protected_private_key ? bw_strdup(v->protected_private_key) : NULL;
-    acct.kdf = v->kdf;
-    acct.settings = v->settings;
-    if (v->access_token) {
-        acct.access_token_enc = bw_encrypt_encstring_str(v->access_token, &v->user_key);
-    }
-    if (v->refresh_token) {
-        acct.refresh_token_enc = bw_encrypt_encstring_str(v->refresh_token, &v->user_key);
-    }
-    if (sync_json) {
-        acct.sync_json_enc = bw_encrypt_encstring_str(sync_json, &v->user_key);
-    }
-    bool ok = bw_store_save(db_path, &acct, err_buf, err_cap);
-    bw_stored_account_free(&acct);
-    return ok;
-}
 
+/* Unlock the stored vault, asking for the master password on the terminal unless it was
+   passed in or set in BW_PASSWORD. */
 static bool unlock_from_store(bw_vault_t *vault,
                               const char *db_path,
                               const char *password_opt,
                               char *err_buf, size_t err_cap) {
-    bw_stored_account_t acct;
-    if (!bw_store_load(db_path, &acct, err_buf, err_cap)) {
-        return false;
-    }
-
+    const char *pw = (password_opt && password_opt[0]) ? password_opt : getenv("BW_PASSWORD");
     char pw_buf[256] = {0};
-    const char *pw = password_opt;
     if (!pw || !pw[0]) {
-        pw = getenv("BW_PASSWORD");
-    }
-    if (!pw || !pw[0]) {
-        char prompt[256];
-        snprintf(prompt, sizeof(prompt), "Master password for %s: ", acct.email);
+        bw_stored_account_t acct;
+        if (!bw_store_load(db_path, &acct, err_buf, err_cap)) return false;
+        char prompt[320];
+        snprintf(prompt, sizeof(prompt), "Master password for %s: ", acct.email ? acct.email : "Bitwarden");
+        bw_stored_account_free(&acct);
         if (!read_line_prompt(prompt, true, pw_buf, sizeof(pw_buf))) {
-            bw_stored_account_free(&acct);
             snprintf(err_buf, err_cap, "failed to read master password");
             return false;
         }
         pw = pw_buf;
     }
-
-    bool ok = bw_vault_unlock_with_password(vault, pw, acct.email, &acct.kdf,
-                                            acct.protected_sym_key,
-                                            acct.protected_private_key,
-                                            NULL, err_buf, err_cap);
+    bool ok = bw_session_unlock(vault, db_path, pw, err_buf, err_cap);
     bw_memzero(pw_buf, sizeof(pw_buf));
-    if (!ok) {
-        bw_stored_account_free(&acct);
-        return false;
-    }
-
-    free(vault->server_url); vault->server_url = bw_strdup(acct.server_url ? acct.server_url : BW_DEFAULT_SERVER);
-    free(vault->email); vault->email = bw_strdup(acct.email);
-    free(vault->device_id); vault->device_id = bw_strdup(acct.device_id);
-    free(vault->protected_sym_key); vault->protected_sym_key = bw_strdup(acct.protected_sym_key);
-    free(vault->protected_private_key);
-    vault->protected_private_key = acct.protected_private_key ? bw_strdup(acct.protected_private_key) : NULL;
-    vault->kdf = acct.kdf;
-    vault->settings = acct.settings;
-
-    if (acct.access_token_enc) {
-        vault->access_token = bw_decrypt_encstring_str(acct.access_token_enc, &vault->user_key, NULL, 0);
-    }
-    if (acct.refresh_token_enc) {
-        vault->refresh_token = bw_decrypt_encstring_str(acct.refresh_token_enc, &vault->user_key, NULL, 0);
-    }
-    if (acct.sync_json_enc) {
-        char *sync_json = bw_decrypt_encstring_str(acct.sync_json_enc, &vault->user_key, NULL, 0);
-        if (sync_json) {
-            bw_vault_load_sync_json(vault, sync_json, err_buf, err_cap);
-            bw_free_secret(sync_json);
-        }
-    }
-
-    bw_stored_account_free(&acct);
-    return true;
-}
-
-static bool do_sync_vault(bw_vault_t *vault,
-                          const char *db_path,
-                          char *status_buf, size_t cap) {
-    if (!vault || !vault->unlocked || !vault->access_token) {
-        snprintf(status_buf, cap, "Sync requires unlocked logged-in vault.");
-        return false;
-    }
-    char *sync_json = NULL;
-    char err[256] = {0};
-    if (!bw_api_sync(vault->server_url, vault->access_token, &sync_json, err, sizeof(err))) {
-        if (vault->refresh_token) {
-            char *new_at = NULL, *new_rt = NULL;
-            if (bw_api_refresh_token(vault->server_url, vault->refresh_token,
-                                     &new_at, &new_rt, err, sizeof(err))) {
-                bw_free_secret(vault->access_token);
-                vault->access_token = new_at;
-                if (new_rt) {
-                    bw_free_secret(vault->refresh_token);
-                    vault->refresh_token = new_rt;
-                }
-                bw_api_sync(vault->server_url, vault->access_token, &sync_json, err, sizeof(err));
-            }
-        }
-    }
-    if (!sync_json) {
-        snprintf(status_buf, cap, "Sync failed: %s", err);
-        return false;
-    }
-
-    bool ok = bw_vault_load_sync_json(vault, sync_json, err, sizeof(err));
-    if (ok) {
-        persist_vault_store(vault, sync_json, db_path, err, sizeof(err));
-        snprintf(status_buf, cap, "Synced %zu vault item(s) from %s.",
-                 vault->cipher_count, vault->server_url);
-    } else {
-        snprintf(status_buf, cap, "Sync decrypt failed: %s", err);
-    }
-    bw_free_secret(sync_json);
     return ok;
 }
+
 
 static int cmd_login(int argc, char **argv, const char *db_path) {
     const char *server = BW_DEFAULT_SERVER;
@@ -551,13 +535,48 @@ static int cmd_login(int argc, char **argv, const char *db_path) {
 
     char tfa_buf[64] = {0};
     if (!logged_in && lresp.two_factor_required) {
-        fprintf(stderr, "Two-factor authentication required (providers: %s).\n",
-                lresp.two_factor_providers);
-        int prov = atoi(lresp.two_factor_providers);
-        bw_login_resp_free(&lresp);
-        if (read_line_prompt("2FA Code: ", false, tfa_buf, sizeof(tfa_buf))) {
-            logged_in = bw_api_login_password(server, email_arg, pw_hash, device_id,
-                                              prov, tfa_buf, NULL, &lresp);
+        int provs[8];
+        size_t nprov = bw_2fa_parse_providers(lresp.two_factor_providers, provs, 8);
+        if (nprov == 0) {
+            snprintf(lresp.error, sizeof(lresp.error),
+                     "this account only offers Duo/WebAuthn two-step login, which needs a web browser; "
+                     "enable an authenticator app or email code in Bitwarden");
+        } else {
+            int prov = provs[0];
+            if (tfa_provider >= 0) {
+                for (size_t i = 0; i < nprov; i++) if (provs[i] == tfa_provider) prov = tfa_provider;
+            } else if (nprov > 1) {
+                fprintf(stderr, "Two-step login required. Choose a method:\n");
+                for (size_t i = 0; i < nprov; i++)
+                    fprintf(stderr, "  %zu) %s\n", i + 1, bw_2fa_provider_name(provs[i]));
+                char choice[16] = {0};
+                if (read_line_prompt("Method [1]: ", false, choice, sizeof(choice))) {
+                    int ci = atoi(choice);
+                    if (ci >= 1 && (size_t)ci <= nprov) prov = provs[ci - 1];
+                }
+            }
+            if (prov == 1) {
+                char eerr[256] = {0};
+                if (bw_api_send_email_2fa(server, email_arg, pw_hash, eerr, sizeof(eerr)))
+                    fprintf(stderr, "Sent a login code to %s.\n", email_arg);
+                else
+                    fprintf(stderr, "Could not send the email code: %s\n", eerr);
+            }
+            for (int attempt = 0; attempt < 3 && !logged_in; attempt++) {
+                bw_login_resp_free(&lresp);
+                char prompt[96];
+                snprintf(prompt, sizeof(prompt), "%s code: ", bw_2fa_provider_name(prov));
+                if (!read_line_prompt(prompt, false, tfa_buf, sizeof(tfa_buf))) break;
+                logged_in = bw_api_login_password(server, email_arg, pw_hash, device_id,
+                                                  prov, tfa_buf, NULL, &lresp);
+                bw_memzero(tfa_buf, sizeof(tfa_buf));
+                if (!logged_in && lresp.two_factor_required && attempt < 2)
+                    fprintf(stderr, "That code was not accepted. Try again.\n");
+                else if (!logged_in)
+                    break;
+            }
+            if (!logged_in && !lresp.error[0])
+                snprintf(lresp.error, sizeof(lresp.error), "no two-step code entered");
         }
     } else if (!logged_in && lresp.new_device_otp_required) {
         fprintf(stderr, "New device verification required. Check your email.\n");
@@ -603,9 +622,10 @@ static int cmd_login(int argc, char **argv, const char *db_path) {
     bw_login_resp_free(&lresp);
 
     char status[256] = {0};
-    if (!do_sync_vault(&vault, db_path, status, sizeof(status))) {
+    if (!bw_session_sync(&vault, db_path, status, sizeof(status))) {
         fprintf(stderr, "Warning: %s\n", status);
-        persist_vault_store(&vault, NULL, db_path, err, sizeof(err));
+        if (!bw_session_persist(&vault, NULL, db_path, err, sizeof(err)))
+            fprintf(stderr, "Warning: could not save the account locally: %s\n", err);
     } else {
         fprintf(stderr, "%s\n", status);
     }
@@ -687,10 +707,9 @@ int main(int argc, char **argv) {
         bw_vault_init(&vault);
         bw_lb_conn_t lb;
         bw_lb_init(&lb);
-        rc = bw_gui_run(&vault, &lb, &gopts);
+        rc = run_gui_instance(&vault, &lb, &gopts);
         bw_lb_close(&lb);
         bw_vault_free(&vault);
-        remove_pidfile();
     } else if (strcmp(cmd, "login") == 0) {
         rc = cmd_login(argc - 2, argv + 2, db_path);
     } else if (strcmp(cmd, "logout") == 0) {
@@ -717,7 +736,7 @@ int main(int argc, char **argv) {
             rc = 1;
         } else {
             char status[256] = {0};
-            if (do_sync_vault(&vault, db_path, status, sizeof(status))) {
+            if (bw_session_sync(&vault, db_path, status, sizeof(status))) {
                 printf("%s\n", status);
             } else {
                 fprintf(stderr, "Error: %s\n", status);
@@ -836,7 +855,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Error: %s\n", lb.last_error);
                 rc = 1;
             } else {
-                rc = bw_tui_run(&vault, &lb, db_path, do_sync_vault);
+                rc = bw_tui_run(&vault, &lb, db_path, bw_session_sync);
             }
         } else {
             daemonize_if_requested(foreground);
@@ -851,7 +870,7 @@ int main(int argc, char **argv) {
                 gopts.profile_name = profile;
                 gopts.profile_path = profile_path;
                 gopts.webdriver_port = port;
-                rc = bw_gui_run(&vault, &lb, &gopts);
+                rc = run_gui_instance(&vault, &lb, &gopts);
             }
             remove_pidfile();
         }
@@ -887,7 +906,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Error: %s\n", err);
                 rc = 1;
             } else {
-                rc = bw_tui_run(&vault, &lb, db_path, do_sync_vault);
+                rc = bw_tui_run(&vault, &lb, db_path, bw_session_sync);
             }
         } else {
             daemonize_if_requested(foreground);
@@ -898,8 +917,7 @@ int main(int argc, char **argv) {
             gopts.db_path = db_path;
             gopts.devtools_port = dt_port ? dt_port : BW_DEFAULT_DEVTOOLS_PORT;
             gopts.webdriver_port = wd_port ? wd_port : BW_DEFAULT_WEBDRIVER_PORT;
-            rc = bw_gui_run(&vault, &lb, &gopts);
-            remove_pidfile();
+            rc = run_gui_instance(&vault, &lb, &gopts);
         }
         bw_lb_close(&lb);
         bw_vault_free(&vault);

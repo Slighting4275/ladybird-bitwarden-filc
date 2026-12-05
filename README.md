@@ -30,7 +30,7 @@ All cryptographic operations run under Fil-C's memory-safe InvisiCaps + concurre
 ```sh
 filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
   src/bw_json.c src/bw_crypto.c src/bw_api.c src/bw_store.c \
-  src/bw_vault.c src/bw_ladybird.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c src/bw_tui.c src/main.c \
+  src/bw_vault.c src/bw_session.c src/bw_ladybird.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c src/bw_tui.c src/main.c \
   -o ladybird-bw -lcurl -lcrypto -lssl -lsqlite3 -lncurses -lm -lpthread
 
 filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
@@ -49,7 +49,7 @@ filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -We
 ```sh
 filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
   src/bw_json.c src/bw_crypto.c src/bw_api.c src/bw_store.c \
-  src/bw_vault.c src/bw_ladybird.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c tests/test_all.c \
+  src/bw_vault.c src/bw_session.c src/bw_ladybird.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c tests/test_all.c \
   -o test_all -lcurl -lcrypto -lssl -lsqlite3 -lm -lpthread && ./test_all
 ```
 

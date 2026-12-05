@@ -33,6 +33,7 @@ void bw_sb_init(bw_strbuf_t *sb) {
 }
 
 void bw_sb_free(bw_strbuf_t *sb) {
+    if (sb->buf) OPENSSL_cleanse(sb->buf, sb->cap);
     free(sb->buf);
     sb->buf = NULL;
     sb->len = 0;
@@ -327,6 +328,7 @@ static bw_json_val_t *parse_object(json_parser_t *p) {
         }
         skip_ws(p);
         if (p->pos >= p->len || p->src[p->pos] != ':') {
+            OPENSSL_cleanse(key, strlen(key));
             free(key);
             bw_json_free(v);
             return NULL;
@@ -335,6 +337,7 @@ static bw_json_val_t *parse_object(json_parser_t *p) {
         skip_ws(p);
         bw_json_val_t *val = parse_value(p);
         if (!val) {
+            OPENSSL_cleanse(key, strlen(key));
             free(key);
             bw_json_free(v);
             return NULL;
@@ -343,6 +346,7 @@ static bw_json_val_t *parse_object(json_parser_t *p) {
             size_t ncap = v->u.obj.cap ? v->u.obj.cap * 2 : 8;
             bw_json_kv_t *nentries = realloc(v->u.obj.entries, ncap * sizeof(*nentries));
             if (!nentries) {
+                OPENSSL_cleanse(key, strlen(key));
                 free(key);
                 bw_json_free(val);
                 bw_json_free(v);
@@ -410,6 +414,7 @@ static bw_json_val_t *parse_value(json_parser_t *p) {
         if (!s) return NULL;
         bw_json_val_t *v = alloc_val(BW_JSON_STRING);
         if (!v) {
+            OPENSSL_cleanse(s, strlen(s));
             free(s);
             return NULL;
         }

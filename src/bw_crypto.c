@@ -94,6 +94,8 @@ uint8_t *bw_b64_decode(const char *b64, size_t *out_len) {
         if (c == '=' || isspace(c)) continue;
         int v = b64_val(c);
         if (v < 0) {
+            bw_memzero(out, n);
+            bw_memzero(&buf, sizeof(buf));
             free(out);
             return NULL;
         }
@@ -124,6 +126,8 @@ uint8_t *bw_b32_decode(const char *b32, size_t *out_len) {
         else if (c >= 'a' && c <= 'z') v = c - 'a';
         else if (c >= '2' && c <= '7') v = c - '2' + 26;
         if (v < 0) {
+            bw_memzero(out, n);
+            bw_memzero(&buf, sizeof(buf));
             free(out);
             return NULL;
         }

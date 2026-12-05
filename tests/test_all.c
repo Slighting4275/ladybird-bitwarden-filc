@@ -3,6 +3,7 @@
 #include "../src/bw_gui.h"
 #include "../src/bw_json.h"
 #include "../src/bw_ladybird.h"
+#include "../src/bw_session.h"
 #include "../src/bw_store.h"
 #include "../src/bw_ttf.h"
 #include "../src/bw_vault.h"
@@ -776,6 +777,52 @@ static void test_api_crud_and_auth(void) {
     close(lfd);
 }
 
+static void test_review_fixes(void) {
+    /* Decoders reject bad input (and wipe the partial output on the way out). */
+    size_t n = 0;
+    CHECK(bw_b64_decode("QUJD*REVG", &n) == NULL, "base64 rejects invalid character");
+    CHECK(bw_b32_decode("JBSW!Y3DP", &n) == NULL, "base32 rejects invalid character");
+
+    /* 2FA providers: only code-entry methods, no duplicates, order kept. */
+    int provs[8];
+    size_t np = bw_2fa_parse_providers("7,1,0,2,1,3", provs, 8);
+    CHECK(np == 3 && provs[0] == 1 && provs[1] == 0 && provs[2] == 3,
+          "2FA parser keeps email/app/yubikey, drops Duo/WebAuthn and duplicates");
+    CHECK(bw_2fa_parse_providers("7,2", provs, 8) == 0, "2FA parser: browser-only providers give none");
+    CHECK(bw_2fa_parse_providers(NULL, provs, 8) == 0, "2FA parser: NULL list");
+    CHECK(strcmp(bw_2fa_provider_name(0), "Authenticator app") == 0, "2FA provider name");
+
+    /* Saving without a sync payload (settings change, token refresh) keeps the cached vault
+       for the same account, and drops it when the account changes. */
+    const char *path = "/tmp/ladybird_bw_test_session.db";
+    unlink(path);
+    bw_vault_t v;
+    bw_vault_init(&v);
+    for (int i = 0; i < BW_KEY_LEN; i++) { v.user_key.enc_key[i] = (uint8_t)i; v.user_key.mac_key[i] = (uint8_t)(255 - i); }
+    v.user_key.has_mac_key = true;
+    v.user_key.valid = true;
+    v.server_url = bw_strdup("https://vault.example.test");
+    v.email = bw_strdup("alice@example.test");
+    v.device_id = bw_strdup("11111111-2222-4333-8444-555555555555");
+    v.protected_sym_key = bw_strdup("2.abc|def|ghi");
+    char err[256] = {0};
+    CHECK(bw_session_persist(&v, "{\"ciphers\":[]}", path, err, sizeof(err)), "session persist with sync payload");
+    CHECK(bw_session_persist(&v, NULL, path, err, sizeof(err)), "session persist without sync payload");
+    bw_stored_account_t a;
+    CHECK(bw_store_load(path, &a, err, sizeof(err)) && a.sync_json_enc != NULL,
+          "session persist keeps the cached vault for the same account");
+    bw_stored_account_free(&a);
+    free(v.email);
+    v.email = bw_strdup("bob@example.test");
+    CHECK(bw_session_persist(&v, NULL, path, err, sizeof(err)), "session persist for another account");
+    CHECK(bw_store_load(path, &a, err, sizeof(err)) && a.sync_json_enc == NULL,
+          "session persist drops another account's cached vault");
+    bw_stored_account_free(&a);
+    bw_store_clear(path, NULL, 0);
+    unlink(path);
+    bw_vault_free(&v);
+}
+
 int main(void) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     test_json();
@@ -784,6 +831,7 @@ int main(void) {
     test_totp();
     test_uri_matching();
     test_sqlite_store();
+    test_review_fixes();
     test_api_crud_and_auth();
     test_e2e_real_ladybird_webdriver();
     test_e2e_real_ladybird_devtools();

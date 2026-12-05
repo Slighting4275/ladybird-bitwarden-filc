@@ -10,6 +10,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#define BW_SESSION_EXPIRED_MSG "Your Bitwarden session expired. Log in again to sync."
+
 /* Save the account, tokens and (when given) the sync payload, all encrypted with the
    user key. With sync_json NULL the cached vault is kept if the store holds the same
    account on the same server, so saving settings or a rotated token never drops it. */
@@ -27,5 +29,8 @@ bool bw_session_refresh_token(bw_vault_t *v, const char *db_path, char *err_buf,
 /* Pull the vault from the server (refreshing an expired access token once), load it and
    save it. Writes a user-facing result into msg either way. */
 bool bw_session_sync(bw_vault_t *v, const char *db_path, char *msg, size_t msg_cap);
+
+/* True while the vault holds a server session (it can sync and save changes). */
+bool bw_session_online(const bw_vault_t *v);
 
 #endif

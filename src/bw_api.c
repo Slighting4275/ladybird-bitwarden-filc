@@ -100,6 +100,7 @@ static bool http_request(const char *method,
     headers = curl_slist_append(headers, "Accept: application/json");
     headers = curl_slist_append(headers, "Bitwarden-Client-Name: browser");
     headers = curl_slist_append(headers, "Bitwarden-Client-Version: 2026.2.0");
+    headers = curl_slist_append(headers, "Device-Type: 2"); /* as the official clients send */
     if (content_type) {
         char hbuf[256];
         snprintf(hbuf, sizeof(hbuf), "Content-Type: %s", content_type);

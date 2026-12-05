@@ -1596,10 +1596,36 @@ static void draw_popup(bw_x11_surface_t *s, gui_state_t *g, const bw_vault_t *va
 }
 
 
-static bool gui_sync_vault(gui_state_t *g, bw_vault_t *vault, const char *db_path) {
+/* The server ended the session: lock, and open the login form for the same account so
+   one password (and 2FA) entry restores syncing, as the official clients do. */
+static void gui_session_expired(gui_state_t *g, bw_vault_t *vault, bw_x11_conn_t *x11) {
+    char server[sizeof(g->server_buf)], email[sizeof(g->email_buf)];
+    snprintf(server, sizeof(server), "%s", vault->server_url ? vault->server_url : BW_DEFAULT_SERVER);
+    snprintf(email, sizeof(email), "%s", vault->email ? vault->email : "");
+    bw_vault_lock(vault);
+    if (x11) bw_x11_clipboard_clear(x11);
+    wipe_gui_secrets(g);
+    reset_login_challenge(g);
+    g->clip_expire_at = 0;
+    g->confirm_del = false;
+    rebuild_rows(g, vault);
+    snprintf(g->server_buf, sizeof(g->server_buf), "%s", server);
+    snprintf(g->email_buf, sizeof(g->email_buf), "%s", email);
+    g->login_apikey_mode = false;
+    g->screen = SCREEN_LOGIN;
+    focus_field(g, FIELD_PASSWORD);
+    g->dirty_shield = true;
+    set_status(g, BW_SESSION_EXPIRED_MSG, true, false);
+}
+
+static bool gui_sync_vault(gui_state_t *g, bw_vault_t *vault, const char *db_path, bw_x11_conn_t *x11) {
     char msg[256] = {0};
     bool ok = bw_session_sync(vault, db_path, msg, sizeof(msg));
     if (ok) rebuild_rows(g, vault);
+    if (!ok && vault->unlocked && !bw_session_online(vault)) {
+        gui_session_expired(g, vault, x11);
+        return false;
+    }
     set_status(g, msg, !ok, ok);
     return ok;
 }
@@ -1760,7 +1786,7 @@ static void gui_attempt_login(gui_state_t *g, bw_vault_t *vault, const bw_lb_con
     g->dirty_shield = true;
     /* Persist authenticated account immediately so a transient sync error never drops login */
     bw_session_persist(vault, NULL, opts->db_path, NULL, 0);
-    gui_sync_vault(g, vault, opts->db_path);
+    gui_sync_vault(g, vault, opts->db_path, NULL); /* just logged in: session is fresh */
     if (g->tab_match_count == 0) {
         g->nav = NAV_VAULT;
         rebuild_rows(g, vault);
@@ -2487,11 +2513,13 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                                                                      &draft, serr, sizeof(serr));
                                 }
                             }
+                            if (!ok && !bw_session_online(vault))
+                                snprintf(serr, sizeof(serr), "%s", BW_SESSION_EXPIRED_MSG);
                             if (ok) {
                                 wipe_editor_secrets(&g);
                                 g.screen = SCREEN_MAIN;
                                 focus_field(&g, FIELD_NONE);
-                                gui_sync_vault(&g, vault, opts->db_path);
+                                gui_sync_vault(&g, vault, opts->db_path, x11);
                             } else {
                                 set_status(&g, serr, true, false);
                             }
@@ -2503,7 +2531,7 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                 /* SCREEN_MAIN header & bottom nav */
                 if (!pt_in(mx, my, g.r_btn_d_del)) g.confirm_del = false;
                 if (pt_in(mx, my, g.r_hdr_add)) { open_new_login_editor(&g, 0, NULL); break; }
-                if (pt_in(mx, my, g.r_hdr_sync)) { gui_sync_vault(&g, vault, opts->db_path); break; }
+                if (pt_in(mx, my, g.r_hdr_sync)) { gui_sync_vault(&g, vault, opts->db_path, x11); break; }
                 if (pt_in(mx, my, g.r_hdr_lock)) { lock_now(&g, vault, x11, "Vault locked; keys wiped."); break; }
 
                 bool nav_hit = false;
@@ -2553,8 +2581,10 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                                     dok = bw_api_soft_delete_cipher(vault->server_url, vault->access_token, sel->id, derr, sizeof(derr));
                                 }
                             }
+                            if (!dok && !bw_session_online(vault))
+                                snprintf(derr, sizeof(derr), "%s", BW_SESSION_EXPIRED_MSG);
                             if (dok) {
-                                gui_sync_vault(&g, vault, opts->db_path);
+                                gui_sync_vault(&g, vault, opts->db_path, x11);
                             } else {
                                 set_status(&g, derr[0] ? derr : "Move to Trash requires online session.", true, false);
                             }
@@ -2702,7 +2732,7 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                             set_status(&g, "Updated default URI match detection.", false, true);
                         }
                     }
-                    if (pt_in(mx, my, g.r_set_sync)) gui_sync_vault(&g, vault, opts->db_path);
+                    if (pt_in(mx, my, g.r_set_sync)) gui_sync_vault(&g, vault, opts->db_path, x11);
                     else if (pt_in(mx, my, g.r_set_lock_now)) lock_now(&g, vault, x11, "Vault locked.");
                     else if (pt_in(mx, my, g.r_set_logout)) {
                         bw_vault_lock(vault);

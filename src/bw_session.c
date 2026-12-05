@@ -94,7 +94,24 @@ bool bw_session_refresh_token(bw_vault_t *v, const char *db_path, char *err_buf,
         return false;
     }
     char *nat = NULL, *nrt = NULL;
-    if (!bw_api_refresh_token(v->server_url, v->refresh_token, &nat, &nrt, err_buf, err_cap)) return false;
+    char rerr[256] = {0};
+    if (!bw_api_refresh_token(v->server_url, v->refresh_token, &nat, &nrt, rerr, sizeof(rerr))) {
+        if (strstr(rerr, "invalid_grant") != NULL) {
+            /* The server has ended this session (expired or revoked refresh token). As in
+               the official clients, drop it for good, saved copy included, so it is never
+               retried; the offline vault cache stays usable. */
+            bw_free_secret(v->access_token);
+            v->access_token = NULL;
+            bw_free_secret(v->refresh_token);
+            v->refresh_token = NULL;
+            if (db_path && v->unlocked) bw_session_persist(v, NULL, db_path, NULL, 0);
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", BW_SESSION_EXPIRED_MSG);
+        } else if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "%s", rerr);
+        }
+        bw_memzero(rerr, sizeof(rerr));
+        return false;
+    }
     bw_free_secret(v->access_token);
     v->access_token = nat;
     if (nrt) {
@@ -118,8 +135,11 @@ bool bw_session_sync(bw_vault_t *v, const char *db_path, char *msg, size_t msg_c
         if (bw_session_refresh_token(v, db_path, rerr, sizeof(rerr))) {
             err[0] = '\0';
             bw_api_sync(v->server_url, v->access_token, &sync_json, err, sizeof(err));
+        } else if (!bw_session_online(v)) {
+            snprintf(msg, msg_cap, "%s", BW_SESSION_EXPIRED_MSG);
+            return false;
         } else {
-            snprintf(err, sizeof(err), "session expired (%s)", rerr);
+            snprintf(err, sizeof(err), "could not renew the session (%s)", rerr);
         }
     }
     if (!sync_json) {
@@ -135,4 +155,8 @@ bool bw_session_sync(bw_vault_t *v, const char *db_path, char *msg, size_t msg_c
     }
     bw_free_secret(sync_json);
     return ok;
+}
+
+bool bw_session_online(const bw_vault_t *v) {
+    return v && (v->access_token || v->refresh_token);
 }

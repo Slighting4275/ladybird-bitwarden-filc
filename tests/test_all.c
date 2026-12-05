@@ -298,6 +298,7 @@ typedef struct {
     volatile int stop;
     char *protected_sym_key;
     char *sync_json;
+    volatile int token_requests_with_device_type;
 } mock_server_t;
 
 static void send_http(int fd, const char *status, const char *ctype, const char *body) {
@@ -332,7 +333,10 @@ static void *mock_server_thread(void *arg) {
                 send_http(cfd, "200 OK", "application/json",
                           "{\"kdf\":0,\"kdfIterations\":5000,\"kdfMemory\":null,\"kdfParallelism\":null}");
             } else if (strncmp(req, "POST /identity/connect/token ", 29) == 0) {
-                if (strstr(req, "grant_type=refresh_token")) {
+                if (strstr(req, "\r\nDevice-Type: 2\r\n")) srv->token_requests_with_device_type++;
+                if (strstr(req, "grant_type=refresh_token") && strstr(req, "refresh_token=revoked-rt")) {
+                    send_http(cfd, "400 Bad Request", "application/json", "{\"error\":\"invalid_grant\"}");
+                } else if (strstr(req, "grant_type=refresh_token")) {
                     send_http(cfd, "200 OK", "application/json",
                               "{\"access_token\":\"refreshed-jwt-999\",\"refresh_token\":\"refreshed-rt-888\"}");
                 } else if (strstr(req, "username=tfa%40test") && !strstr(req, "twoFactorToken=654321")) {
@@ -363,6 +367,8 @@ static void *mock_server_thread(void *arg) {
                                  strstr(req, "\"linkedId\":100");
                 send_http(cfd, preserved ? "200 OK" : "400 Bad Request", "application/json",
                           preserved ? "{\"id\":\"c1\"}" : "{\"error\":\"missing preserved metadata\"}");
+            } else if (strncmp(req, "GET /api/sync", 13) == 0 && strstr(req, "Bearer expired-jwt")) {
+                send_http(cfd, "401 Unauthorized", "application/json", "{}");
             } else if (strncmp(req, "GET /api/sync", 13) == 0) {
                 send_http(cfd, "200 OK", "application/json", srv->sync_json);
             } else if (strncmp(req, "GET /login ", 11) == 0) {
@@ -1000,6 +1006,68 @@ static void test_official_domain_matching(void) {
     bw_vault_free(&v);
 }
 
+/* Regression: "Sync failed: session expired (refresh HTTP 400: invalid_grant)" left the
+   dead session in place forever. Like the official clients, an invalid_grant on refresh
+   ends the online session (tokens dropped and saved) and asks the user to log in again;
+   and token requests carry the Device-Type header the official clients send. */
+static void test_session_expired(void) {
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    int opt = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(lfd, 16) == 0, "expiry mock server");
+    socklen_t alen = sizeof(addr);
+    getsockname(lfd, (struct sockaddr *)&addr, &alen);
+    mock_server_t srv = { .listen_fd = lfd, .port = ntohs(addr.sin_port), .protected_sym_key = "2.x|y|z",
+                          .sync_json = "{\"ciphers\":[],\"folders\":[]}" };
+    pthread_t th;
+    pthread_create(&th, NULL, mock_server_thread, &srv);
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d", srv.port);
+
+    const char *db = "/tmp/ladybird_bw_test_expiry.db";
+    unlink(db);
+    bw_vault_t v;
+    bw_vault_init(&v);
+    bw_generate_symkey(&v.user_key);
+    v.unlocked = true;
+    v.server_url = bw_strdup(url);
+    v.email = bw_strdup("alice@example.test");
+    v.device_id = bw_strdup("11111111-2222-4333-8444-555555555555");
+    v.protected_sym_key = bw_strdup("2.abc|def|ghi");
+    v.access_token = bw_strdup("expired-jwt");
+    v.refresh_token = bw_strdup("revoked-rt");
+    char err[256] = {0}, msg[256] = {0};
+    CHECK(bw_session_persist(&v, "{\"ciphers\":[]}", db, err, sizeof(err)), "expiry: initial save");
+
+    CHECK(!bw_session_sync(&v, db, msg, sizeof(msg)), "expiry: sync fails");
+    CHECK(strstr(msg, "Log in again") != NULL, "expiry: message tells the user to log in again");
+    CHECK(v.access_token == NULL && v.refresh_token == NULL, "expiry: dead tokens dropped from memory");
+    CHECK(!bw_session_online(&v), "expiry: session reported offline");
+    bw_stored_account_t a;
+    CHECK(bw_store_load(db, &a, err, sizeof(err)) && a.refresh_token_enc == NULL && a.access_token_enc == NULL,
+          "expiry: dead tokens removed from the saved vault");
+    CHECK(a.sync_json_enc != NULL, "expiry: offline vault cache kept");
+    bw_stored_account_free(&a);
+    CHECK(srv.token_requests_with_device_type > 0, "token requests send Device-Type header");
+
+    /* A transient failure (not invalid_grant) must not end the session. */
+    v.access_token = bw_strdup("expired-jwt");
+    v.refresh_token = bw_strdup("good-rt");
+    CHECK(bw_session_sync(&v, db, msg, sizeof(msg)), "expiry: expired access token is refreshed and sync succeeds");
+    CHECK(bw_session_online(&v), "expiry: refreshed session stays online");
+
+    srv.stop = 1;
+    pthread_join(th, NULL);
+    close(lfd);
+    bw_store_clear(db, NULL, 0);
+    unlink(db);
+    bw_vault_free(&v);
+}
+
 int main(void) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     test_json();
@@ -1011,6 +1079,7 @@ int main(void) {
     test_review_fixes();
     test_site_matching();
     test_official_domain_matching();
+    test_session_expired();
     test_api_crud_and_auth();
     test_e2e_real_ladybird_webdriver();
     test_e2e_real_ladybird_devtools();

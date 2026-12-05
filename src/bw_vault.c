@@ -465,9 +465,17 @@ bool bw_vault_unlock_with_password(bw_vault_t *v,
         return false;
     }
 
-    bw_vault_lock(v);
-    v->user_key = user_key;
+    ok = bw_vault_unlock_with_key(v, &user_key, protected_private_key, sync_json, err_buf, err_cap);
     bw_memzero(&user_key, sizeof(user_key));
+    return ok;
+}
+
+bool bw_vault_unlock_with_key(bw_vault_t *v, const bw_symkey_t *user_key,
+                              const char *protected_private_key, const char *sync_json,
+                              char *err_buf, size_t err_cap) {
+    if (!v || !user_key || !user_key->valid) return false;
+    bw_vault_lock(v);
+    v->user_key = *user_key;
 
     if (protected_private_key && protected_private_key[0]) {
         bw_decrypt_encstring_bytes(protected_private_key, &v->user_key, NULL, 0,

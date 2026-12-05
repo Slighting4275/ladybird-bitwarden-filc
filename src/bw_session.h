@@ -22,6 +22,12 @@ bool bw_session_persist(const bw_vault_t *v, const char *sync_json, const char *
 bool bw_session_unlock(bw_vault_t *v, const char *db_path, const char *password,
                        char *err_buf, size_t err_cap);
 
+/* Unlock from the local store with a user key handed over by the watch daemon, which
+   keeps it in memory between Ladybird sessions. Refused unless the key decrypts this
+   account's saved data. */
+bool bw_session_unlock_with_key(bw_vault_t *v, const char *db_path, const bw_symkey_t *user_key,
+                                char *err_buf, size_t err_cap);
+
 /* Exchange the refresh token for a new access token and save the rotated tokens at once,
    so a later network failure cannot strand a refresh token the server has retired. */
 bool bw_session_refresh_token(bw_vault_t *v, const char *db_path, char *err_buf, size_t err_cap);

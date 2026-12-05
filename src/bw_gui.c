@@ -1,9 +1,11 @@
 #include "bw_gui.h"
 #include "bw_api.h"
+#include "bw_atspi.h"
 #include "bw_session.h"
 #include "bw_crypto.h"
 #include "bw_font.h"
 #include "bw_json.h"
+#include "bw_keyhold.h"
 #include "bw_store.h"
 #include "bw_ttf.h"
 #include "bw_vault.h"
@@ -348,6 +350,8 @@ typedef struct {
 
     bw_browser_tab_t active_tab;
     char *x11_tab_title;
+    bw_atspi_t *atspi;          /* accessibility bus: the shown tab's address */
+    time_t atspi_retry_at;      /* next connect attempt after a failure */
     gui_row_t *rows;
     size_t row_count;
     size_t selected;
@@ -1955,7 +1959,44 @@ static void refresh_browser_tab(gui_state_t *g, const bw_vault_t *vault,
             } else free(title);
         }
     }
-    if (lb && lb->mode != BW_LB_NONE) {
+    /* First choice: the address bar of the shown tab, over the accessibility bus. Exact,
+       and needs no DevTools server (so no "DevTools is enabled" banner, no open port). */
+    bool from_atspi = false;
+    if (g->embedded && g->lb_xid && x11 && g->x11_tab_title) {
+        time_t now = time(NULL);
+        if (!g->atspi && now >= g->atspi_retry_at) {
+            char *addr = bw_x11_get_root_string(x11, "AT_SPI_BUS");
+            if (addr) g->atspi = bw_atspi_connect(addr, NULL, 0);
+            free(addr);
+            if (!g->atspi) g->atspi_retry_at = now + 10;
+        }
+        if (g->atspi) {
+            char url[4096];
+            bw_atspi_result_t r = bw_atspi_ladybird_url(g->atspi, g->x11_tab_title, url, sizeof(url));
+            if (r == BW_ATSPI_ERROR) {
+                bw_atspi_close(g->atspi);
+                g->atspi = NULL;
+                g->atspi_retry_at = now + 2;
+            } else if (r == BW_ATSPI_EDITING) {
+                from_atspi = true; /* you are typing in the bar: keep the page's address */
+            } else if (r == BW_ATSPI_URL || r == BW_ATSPI_EMPTY) {
+                from_atspi = true;
+                const char *nu = (r == BW_ATSPI_URL) ? url : NULL;
+                bool differs = nu ? (!g->active_tab.url || strcmp(g->active_tab.url, nu) != 0)
+                                  : (g->active_tab.url != NULL);
+                if (differs) {
+                    free(g->active_tab.id); free(g->active_tab.title); free(g->active_tab.url);
+                    memset(&g->active_tab, 0, sizeof(g->active_tab));
+                    if (nu) {
+                        g->active_tab.url = bw_strdup(nu);
+                        g->active_tab.title = bw_strdup(g->x11_tab_title);
+                    }
+                    changed = true;
+                }
+            }
+        }
+    }
+    if (!from_atspi && lb && lb->mode != BW_LB_NONE) {
         bw_browser_tab_t nt;
         if (bw_lb_find_active_tab_by_title(lb, g->x11_tab_title, &nt)) {
             if ((!g->active_tab.url && nt.url) ||
@@ -2223,7 +2264,7 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
         bw_x11_surface_destroy(shield);
         bw_ttf_free(g.font_reg); bw_ttf_free(g.font_bold);
         bw_x11_disconnect(x11);
-        free(g.rows); free(g.x11_tab_title);
+        free(g.rows); free(g.x11_tab_title); bw_atspi_close(g.atspi);
         free(g.active_tab.id); free(g.active_tab.title); free(g.active_tab.url);
         return closed ? 1 : 0;
     }
@@ -2238,7 +2279,31 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
        item from any path (keys, wheel, click, search) resets its page and delete confirm. */
     size_t shown_cipher = SIZE_MAX;
 
+    /* What the watch daemon last heard (bw_keyhold.h): a report goes out on any change of
+       lock state, key or timeout, so every lock path (button, auto-lock, expired session,
+       logout) makes it forget the key, and every unlock lets the next window skip the
+       password. It starts as what main() unlocked with, which the daemon already holds. */
+    bool kh_known = vault->unlocked;
+    bool kh_unlocked = vault->unlocked;
+    int kh_timeout = vault->settings.vault_timeout_min;
+    bw_symkey_t kh_key = vault->user_key;
+
     while (!g.quit) {
+        if (opts->key_link &&
+            (!kh_known || kh_unlocked != vault->unlocked ||
+             kh_timeout != vault->settings.vault_timeout_min ||
+             (vault->unlocked && memcmp(&kh_key, &vault->user_key, sizeof(kh_key)) != 0))) {
+            bw_keyhold_rec_t rec = { .has_key = vault->unlocked,
+                                     .timeout_min = vault->settings.vault_timeout_min };
+            if (vault->unlocked) rec.key = vault->user_key;
+            bw_keyhold_send(opts->key_fd, &rec);
+            bw_keyhold_clear(&rec);
+            kh_known = true;
+            kh_unlocked = vault->unlocked;
+            kh_timeout = vault->settings.vault_timeout_min;
+            bw_memzero(&kh_key, sizeof(kh_key));
+            if (vault->unlocked) kh_key = vault->user_key;
+        }
         if (g_gui_sigusr1) {
             g.user_detached = true;
             g.quit = true;
@@ -2863,6 +2928,8 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
     bw_x11_clipboard_clear(x11);
     free(g.rows);
     free(g.x11_tab_title);
+    bw_memzero(&kh_key, sizeof(kh_key));
+    bw_atspi_close(g.atspi);
     free(g.active_tab.id); free(g.active_tab.title); free(g.active_tab.url);
     bw_x11_surface_destroy(popup);
     bw_x11_surface_destroy(shield);

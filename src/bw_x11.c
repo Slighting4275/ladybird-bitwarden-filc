@@ -806,6 +806,14 @@ char *bw_x11_get_window_title(bw_x11_conn_t *c, uint32_t xid) {
     return (char *)raw;
 }
 
+char *bw_x11_get_root_string(bw_x11_conn_t *c, const char *prop_name) {
+    if (!c || !prop_name) return NULL;
+    uint32_t prop = intern_atom(c, prop_name, true);
+    if (!prop) return NULL;
+    size_t len = 0;
+    return (char *)get_property_raw(c, c->root_win, prop, 31 /* XA_STRING */, false, &len);
+}
+
 bool bw_x11_watch_window(bw_x11_conn_t *c, uint32_t xid) {
     if (!c || !xid) return false;
     uint8_t req[16] = {0};

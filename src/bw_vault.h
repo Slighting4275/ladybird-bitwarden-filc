@@ -22,6 +22,11 @@ bool bw_vault_unlock_with_password(bw_vault_t *v,
                                    const char *sync_json,
                                    char *err_buf, size_t err_cap);
 
+/* Unlock with an already-derived user key (handed over by the running watch daemon). */
+bool bw_vault_unlock_with_key(bw_vault_t *v, const bw_symkey_t *user_key,
+                              const char *protected_private_key, const char *sync_json,
+                              char *err_buf, size_t err_cap);
+
 bool bw_vault_load_sync_json(bw_vault_t *v,
                              const char *sync_json,
                              char *err_buf, size_t err_cap);

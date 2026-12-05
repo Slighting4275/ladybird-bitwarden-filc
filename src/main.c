@@ -3,6 +3,7 @@
 #include "bw_crypto.h"
 #include "bw_gui.h"
 #include "bw_json.h"
+#include "bw_keyhold.h"
 #include "bw_ladybird.h"
 #include "bw_store.h"
 #include "bw_tui.h"
@@ -16,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -181,6 +183,30 @@ static void clear_user_detach(void) {
     free(mp);
 }
 
+/* Reads every lock/unlock report the extension instance has sent; keeps the latest. */
+static void drain_key_sock(int *fd, bw_keyhold_rec_t *held) {
+    if (*fd < 0) return;
+    for (;;) {
+        bw_keyhold_rec_t rec;
+        int r = bw_keyhold_recv(*fd, &rec, 0);
+        if (r == 1) {
+            bw_keyhold_clear(held);
+            *held = rec;
+            bw_keyhold_clear(&rec);
+            continue;
+        }
+        if (r < 0) { close(*fd); *fd = -1; }
+        break;
+    }
+}
+
+/* The instance is gone: take its last report, and start the idle clock for the timeout. */
+static void end_child_link(int *fd, bw_keyhold_rec_t *held, time_t *idle_since) {
+    drain_key_sock(fd, held);
+    if (*fd >= 0) { close(*fd); *fd = -1; }
+    *idle_since = time(NULL);
+}
+
 static int cmd_watch(const char *self_exe, const char *db_path) {
     signal(SIGTERM, on_watch_sig);
     signal(SIGINT, on_watch_sig);
@@ -199,7 +225,15 @@ static int cmd_watch(const char *self_exe, const char *db_path) {
     uint32_t detached_xid = 0;
     bw_x11_conn_t *x11 = NULL;
 
+    /* The vault key, held in memory between Ladybird sessions (see bw_keyhold.h). */
+    bw_keyhold_harden_process();
+    bw_keyhold_rec_t held;
+    memset(&held, 0, sizeof(held));
+    int key_sock = -1;
+    time_t idle_since = time(NULL);
+
     while (!g_watch_stop) {
+        drain_key_sock(&key_sock, &held);
         if (child > 0) {
             int st = 0;
             pid_t r = waitpid(child, &st, WNOHANG);
@@ -209,7 +243,13 @@ static int cmd_watch(const char *self_exe, const char *db_path) {
                 }
                 child = -1;
                 attached_xid = 0;
+                end_child_link(&key_sock, &held, &idle_since);
             }
+        }
+        /* Vault timeout while no Ladybird is open: forget the key. */
+        if (held.has_key && child <= 0 && held.timeout_min > 0 &&
+            time(NULL) - idle_since >= (time_t)held.timeout_min * 60) {
+            bw_keyhold_clear(&held);
         }
 
         if (getenv("DISPLAY")) {
@@ -238,28 +278,44 @@ static int cmd_watch(const char *self_exe, const char *db_path) {
                 bool other_owner = live_pidfile_owner(child > 0 ? child : 0) > 0;
 
                 if (found && child <= 0 && lb_xid != detached_xid && !other_owner) {
+                    int sv[2] = { -1, -1 };
+                    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) sv[0] = sv[1] = -1;
                     pid_t p = fork();
                     if (p == 0) {
                         if (x11) bw_x11_disconnect(x11);
+                        char fdarg[16] = "-1";
+                        if (sv[1] >= 0) {
+                            close(sv[0]);
+                            fcntl(sv[1], F_SETFD, 0); /* inherited across exec */
+                            snprintf(fdarg, sizeof(fdarg), "%d", sv[1]);
+                        }
                         const char *child_argv[] = {
                             exec_path, "gui", "--foreground", "--collapsed",
-                            "--devtools-port", "6000", "--db", db_path, NULL
+                            "--key-fd", fdarg, "--db", db_path, NULL
                         };
                         execvp(exec_path, (char *const *)child_argv);
                         _exit(127);
                     }
+                    if (sv[1] >= 0) close(sv[1]);
                     if (p > 0) {
                         child = p;
                         attached_xid = lb_xid;
+                        key_sock = sv[0];
+                        /* Always answer, so the instance never waits: the key or "none". */
+                        if (key_sock >= 0) bw_keyhold_send(key_sock, &held);
+                    } else if (sv[0] >= 0) {
+                        close(sv[0]);
                     }
                 } else if (!found && child > 0) {
                     stop_child_bounded(child);
                     child = -1;
                     attached_xid = 0;
+                    end_child_link(&key_sock, &held, &idle_since);
                 } else if (found && child > 0 && attached_xid != 0 && lb_xid != attached_xid) {
                     stop_child_bounded(child);
                     child = -1;
                     attached_xid = 0;
+                    end_child_link(&key_sock, &held, &idle_since);
                 }
             }
         }
@@ -267,6 +323,8 @@ static int cmd_watch(const char *self_exe, const char *db_path) {
     }
 
     stop_child_bounded(child);
+    if (key_sock >= 0) close(key_sock);
+    bw_keyhold_clear(&held);
     bw_x11_disconnect(x11);
     return 0;
 }
@@ -701,10 +759,29 @@ int main(int argc, char **argv) {
             else if (strcmp(argv[i], "--standalone") == 0) gopts.standalone = true;
             else if (strcmp(argv[i], "--collapsed") == 0) gopts.start_collapsed = true;
             else if (strcmp(argv[i], "--foreground") == 0) foreground = true;
+            else if (strcmp(argv[i], "--key-fd") == 0 && i + 1 < argc) {
+                int kfd = atoi(argv[++i]);
+                if (kfd > 2) { gopts.key_link = true; gopts.key_fd = kfd; }
+            }
         }
         daemonize_if_requested(foreground);
         bw_vault_t vault;
         bw_vault_init(&vault);
+        if (gopts.key_link) {
+            /* Unlocked earlier in this desktop session: the watch daemon hands the key over. */
+            bw_keyhold_harden_process();
+            fcntl(gopts.key_fd, F_SETFD, FD_CLOEXEC);
+            bw_keyhold_rec_t rec;
+            if (bw_keyhold_recv(gopts.key_fd, &rec, 2000) == 1 && rec.has_key) {
+                char kerr[128] = {0};
+                if (!bw_session_unlock_with_key(&vault, db_path, &rec.key, kerr, sizeof(kerr))) {
+                    bw_vault_lock(&vault);
+                    rec.has_key = false;
+                    bw_keyhold_send(gopts.key_fd, &rec); /* stale key: tell the daemon to drop it */
+                }
+            }
+            bw_keyhold_clear(&rec);
+        }
         bw_lb_conn_t lb;
         bw_lb_init(&lb);
         rc = run_gui_instance(&vault, &lb, &gopts);

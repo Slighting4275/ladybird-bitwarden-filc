@@ -1,7 +1,9 @@
 #include "../src/bw_api.h"
+#include "../src/bw_atspi.h"
 #include "../src/bw_crypto.h"
 #include "../src/bw_gui.h"
 #include "../src/bw_json.h"
+#include "../src/bw_keyhold.h"
 #include "../src/bw_ladybird.h"
 #include "../src/bw_session.h"
 #include "../src/bw_idna.h"
@@ -622,6 +624,91 @@ static void test_e2e_real_ladybird_devtools(void) {
     }
 }
 
+/* Address-bar text to URL (Ladybird hides "https://"). */
+static void test_atspi_bar_text(void) {
+    char u[256];
+    CHECK(bw_atspi_bar_text_to_url("example.com/some/path", u, sizeof(u)) &&
+          strcmp(u, "https://example.com/some/path") == 0, "address bar: bare host gets https://");
+    CHECK(bw_atspi_bar_text_to_url("http://intranet.test/", u, sizeof(u)) &&
+          strcmp(u, "http://intranet.test/") == 0, "address bar: explicit http:// kept");
+    CHECK(bw_atspi_bar_text_to_url("about:newtab", u, sizeof(u)) && strcmp(u, "about:newtab") == 0,
+          "address bar: about: URL kept");
+    CHECK(bw_atspi_bar_text_to_url("localhost:8080/login", u, sizeof(u)) &&
+          strcmp(u, "https://localhost:8080/login") == 0, "address bar: host:port is not a scheme");
+    CHECK(!bw_atspi_bar_text_to_url("   ", u, sizeof(u)), "address bar: empty text is no URL");
+}
+
+/* LIVE: the extension reads the shown tab's address over the accessibility bus, with no
+   DevTools. An isolated Ladybird on a private Xvfb display, two tabs: the welcome tab is
+   shown, example.com is in the background and must not be picked. */
+static void test_e2e_real_ladybird_atspi(void) {
+    if (!getenv("DISPLAY") || access("/usr/bin/Xvfb", X_OK) != 0) {
+        printf("Skipping AT-SPI test (no DISPLAY or Xvfb).\n");
+        return;
+    }
+    bw_x11_conn_t *x11 = bw_x11_connect(NULL, 0);
+    char *bus = x11 ? bw_x11_get_root_string(x11, "AT_SPI_BUS") : NULL;
+    if (x11) bw_x11_disconnect(x11);
+    if (!bus) {
+        printf("Skipping AT-SPI test (no accessibility bus on this desktop).\n");
+        return;
+    }
+    printf("Running LIVE E2E test: REAL Ladybird address bar over AT-SPI (no DevTools)...\n");
+    char rt[] = "/tmp/bw-atspi-XXXXXX";
+    CHECK(mkdtemp(rt) != NULL, "private runtime dir for test Ladybird");
+
+    pid_t xv = fork();
+    if (xv == 0) {
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); }
+        execl("/usr/bin/Xvfb", "Xvfb", ":96", "-screen", "0", "1280x900x24", (char *)NULL);
+        _exit(127);
+    }
+    usleep(800000);
+    pid_t lb = fork();
+    if (lb == 0) {
+        setsid();
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); }
+        setenv("DISPLAY", ":96", 1);
+        setenv("XDG_RUNTIME_DIR", rt, 1);
+        setenv("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1", 1);
+        execl("/opt/ladybird/usr/bin/ladybird", "ladybird", "--temporary-profile",
+              "--window-width", "1000", "--window-height", "700",
+              "https://example.com/some/path", (char *)NULL);
+        _exit(127);
+    }
+
+    char err[256] = {0};
+    bw_atspi_t *a = bw_atspi_connect(bus, err, sizeof(err));
+    CHECK(a != NULL, "connect to the accessibility bus (plain C D-Bus client)");
+    char url[1024] = "";
+    bw_atspi_result_t r = BW_ATSPI_NOT_FOUND;
+    for (int i = 0; a && i < 60 && r != BW_ATSPI_URL; i++) {
+        usleep(250000);
+        r = bw_atspi_ladybird_url(a, "Welcome - Ladybird", url, sizeof(url));
+    }
+    CHECK(r == BW_ATSPI_URL && strcmp(url, "about:welcome") == 0,
+          "AT-SPI reads the shown tab's address (about:welcome), not the background tab");
+    if (r != BW_ATSPI_URL || strcmp(url, "about:welcome") != 0)
+        fprintf(stderr, "  got result %d url \"%s\"\n", (int)r, url);
+    /* Second read comes from the cached field. */
+    r = bw_atspi_ladybird_url(a, "Welcome - Ladybird", url, sizeof(url));
+    CHECK(r == BW_ATSPI_URL && strcmp(url, "about:welcome") == 0, "cached address-bar read");
+    CHECK(bw_atspi_ladybird_url(a, "No Such Window - Ladybird", url, sizeof(url)) == BW_ATSPI_NOT_FOUND,
+          "unknown window title is not guessed");
+    bw_atspi_close(a);
+
+    kill(-lb, SIGTERM);
+    usleep(300000);
+    kill(-lb, SIGKILL);
+    waitpid(lb, NULL, 0);
+    kill(xv, SIGTERM);
+    waitpid(xv, NULL, 0);
+    rmdir(rt);
+    free(bus);
+}
+
 static void test_live_x11_gui(void) {
     if (!getenv("DISPLAY")) {
         printf("Skipping X11 GUI smoke test (DISPLAY unset).\n");
@@ -1101,6 +1188,70 @@ static void test_item_keys(void) {
     bw_vault_free(&v);
 }
 
+/* Unlock once per desktop session: the watch daemon hands the vault key to the next
+   extension instance over a socketpair, and a key-only unlock opens the saved vault, but
+   only with this account's key. */
+static void test_key_handoff(void) {
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0, "key handoff socketpair");
+    bw_keyhold_rec_t out = { .has_key = true, .timeout_min = 15 };
+    bw_generate_symkey(&out.key);
+    CHECK(bw_keyhold_send(sv[0], &out), "send key record");
+    bw_keyhold_rec_t in;
+    CHECK(bw_keyhold_recv(sv[1], &in, 1000) == 1 && in.has_key && in.timeout_min == 15 &&
+          memcmp(in.key.enc_key, out.key.enc_key, BW_KEY_LEN) == 0 &&
+          memcmp(in.key.mac_key, out.key.mac_key, BW_KEY_LEN) == 0, "key record round-trips");
+    bw_keyhold_rec_t none = { .has_key = false, .timeout_min = 0 };
+    CHECK(bw_keyhold_send(sv[0], &none) && bw_keyhold_recv(sv[1], &in, 1000) == 1 && !in.has_key &&
+          !in.key.valid, "lock record carries no key");
+    CHECK(bw_keyhold_recv(sv[1], &in, 50) == 0, "no record pending");
+    CHECK(send(sv[0], "junk", 4, 0) == 4 && bw_keyhold_recv(sv[1], &in, 1000) == -1, "malformed record rejected");
+    close(sv[0]);
+    CHECK(bw_keyhold_recv(sv[1], &in, 1000) == -1, "closed peer reported");
+    close(sv[1]);
+
+    /* Key-only unlock of a saved vault */
+    const char *db = "/tmp/ladybird_bw_test_handoff.db";
+    unlink(db);
+    bw_vault_t v;
+    bw_vault_init(&v);
+    bw_generate_symkey(&v.user_key);
+    v.unlocked = true;
+    v.email = bw_strdup("alice@example.test");
+    v.device_id = bw_strdup("11111111-2222-4333-8444-555555555555");
+    v.protected_sym_key = bw_strdup("2.abc|def|ghi");
+    v.refresh_token = bw_strdup("rt-123");
+    char *n = bw_encrypt_encstring_str("Handoff Login", &v.user_key);
+    bw_strbuf_t sj;
+    bw_sb_init(&sj);
+    bw_sb_append(&sj, "{\"folders\":[],\"ciphers\":[{\"id\":\"h1\",\"type\":1,\"name\":");
+    bw_sb_append_json_str(&sj, n);
+    bw_sb_append(&sj, ",\"login\":{}}]}");
+    char err[256] = {0};
+    CHECK(bw_session_persist(&v, sj.buf, db, err, sizeof(err)), "handoff: vault saved");
+    bw_symkey_t right = v.user_key;
+    bw_vault_free(&v);
+
+    bw_vault_t w;
+    bw_vault_init(&w);
+    CHECK(bw_session_unlock_with_key(&w, db, &right, err, sizeof(err)) && w.unlocked &&
+          w.cipher_count == 1 && w.ciphers[0].name && strcmp(w.ciphers[0].name, "Handoff Login") == 0 &&
+          w.refresh_token && strcmp(w.refresh_token, "rt-123") == 0,
+          "handoff: key-only unlock opens the saved vault and session");
+    bw_vault_free(&w);
+
+    bw_symkey_t wrong;
+    bw_generate_symkey(&wrong);
+    bw_vault_init(&w);
+    CHECK(!bw_session_unlock_with_key(&w, db, &wrong, err, sizeof(err)) && !w.unlocked,
+          "handoff: another key is refused");
+    bw_vault_free(&w);
+    bw_memzero(&right, sizeof(right));
+    bw_sb_free(&sj);
+    free(n);
+    unlink(db);
+}
+
 /* Regression: "Sync failed: session expired (refresh HTTP 400: invalid_grant)" left the
    dead session in place forever. Like the official clients, an invalid_grant on refresh
    ends the online session (tokens dropped and saved) and asks the user to log in again;
@@ -1176,9 +1327,12 @@ int main(void) {
     test_official_domain_matching();
     test_session_expired();
     test_item_keys();
+    test_key_handoff();
     test_api_crud_and_auth();
     test_e2e_real_ladybird_webdriver();
     test_e2e_real_ladybird_devtools();
+    test_atspi_bar_text();
+    test_e2e_real_ladybird_atspi();
     test_live_x11_gui();
     curl_global_cleanup();
 

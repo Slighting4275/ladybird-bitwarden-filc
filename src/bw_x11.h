@@ -77,6 +77,8 @@ bool bw_x11_find_ladybird(bw_x11_conn_t *c, uint32_t *out_xid, int *out_w, int *
 int bw_x11_detect_chrome_height(bw_x11_conn_t *c, uint32_t lb_xid, int lb_w);
 bool bw_x11_get_geometry(bw_x11_conn_t *c, uint32_t xid, int *out_x, int *out_y, int *out_w, int *out_h);
 char *bw_x11_get_window_title(bw_x11_conn_t *c, uint32_t xid);
+/* A STRING property of the root window (e.g. "AT_SPI_BUS"), or NULL. Caller frees. */
+char *bw_x11_get_root_string(bw_x11_conn_t *c, const char *prop_name);
 bool bw_x11_watch_window(bw_x11_conn_t *c, uint32_t xid);
 
 bw_x11_surface_t *bw_x11_surface_create(bw_x11_conn_t *c,

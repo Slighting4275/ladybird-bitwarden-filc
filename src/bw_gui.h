@@ -23,6 +23,8 @@ typedef struct {
     bool auto_attach_devtools;
     bool headless_smoke_frames;  /* For automated X11 smoke testing */
     uint32_t *out_lb_xid;        /* Optional: receives the Ladybird window id attached to */
+    bool key_link;               /* key_fd links to the watch daemon (see bw_keyhold.h) */
+    int key_fd;                  /* every lock/unlock is reported there */
 } bw_gui_opts_t;
 
 int bw_gui_run(bw_vault_t *vault,

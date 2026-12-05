@@ -13,8 +13,11 @@ Ladybird 0.1.0 does not yet expose a built-in WebExtensions / native plugin API 
    - Reads Ladybird's live tab title (`_NET_WM_NAME`) and supports pure-C23 X11 **`XTEST` auto-type autofill** directly into focused Ladybird login fields even on an already-running Ladybird window.
 2. **W3C WebDriver (`ladybird-driver`) — Full DOM Autofill & Save (Zero JavaScript):**
    - When launched with `./ladybird-bw launch`, detects `<input>` username/password/TOTP fields via W3C WebDriver `tag name` queries and autofills directly without injecting JavaScript.
-3. **Firefox DevTools Protocol (`ladybird --devtools=6000`) — Exact Tab URL Matching:**
-   - Automatically connects to `127.0.0.1:6000` if DevTools is enabled in Ladybird to match exact tab URLs via `listTabs`.
+3. **Exact Tab URL over the Accessibility Bus (AT-SPI), No DevTools:**
+   - Reads the address bar of the tab you are looking at from Ladybird's Qt accessibility tree over the desktop accessibility bus (`src/bw_atspi.c`, a plain-C D-Bus client: no libdbus). `ladybird-launcher` starts Ladybird with `QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1` and **without** DevTools, so there is no "DevTools is enabled" banner and no open local debug port.
+   - Firefox DevTools (`ladybird --devtools=6000`) is still used as a fallback if you start Ladybird with it yourself.
+4. **Unlock once per desktop session:**
+   - The `watch` daemon keeps the vault key in memory only (never on disk) while Ladybird is closed and hands it to the next extension instance over a private socketpair (`src/bw_keyhold.c`), so a new Ladybird window does not ask for the master password again. Locking (button, auto-lock, expired session, logout) makes it forget the key; with a vault timeout set, it also forgets it once Ladybird has been closed that long. Logging out of the desktop or rebooting clears it. Processes holding the key are undumpable (no core dumps, no same-user ptrace).
 
 ## Bitwarden Protocol & Cryptography
 
@@ -30,7 +33,7 @@ All cryptographic operations run under Fil-C's memory-safe InvisiCaps + concurre
 ```sh
 filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
   src/bw_json.c src/bw_crypto.c src/bw_api.c src/bw_store.c \
-  src/bw_vault.c src/bw_idna.c src/bw_psl.c src/bw_psl_data.c src/bw_session.c src/bw_ladybird.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c src/bw_tui.c src/main.c \
+  src/bw_vault.c src/bw_idna.c src/bw_psl.c src/bw_psl_data.c src/bw_session.c src/bw_keyhold.c src/bw_ladybird.c src/bw_atspi.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c src/bw_tui.c src/main.c \
   -o ladybird-bw -lcurl -lcrypto -lssl -lsqlite3 -lncurses -lm -lpthread
 
 filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
@@ -47,7 +50,7 @@ Logins are matched to the page with Bitwarden's URI match rules (Base domain, Ho
 - **Equivalent domains** (yours and Bitwarden's global list, e.g. google.com = youtube.com) come from the vault sync.
 - **Default URI match** for URIs with no rule of their own: Settings → *Default URI Match Detection*, unless your organization's policy sets it.
 
-Exact page URLs need Ladybird's DevTools server, which `ladybird-launcher` turns on (`--devtools=6000`). Without it, matching falls back to the window title and lists only logins whose site name is the title's site-name part.
+Exact page URLs come from the address bar over the accessibility bus (start Ladybird through `ladybird-launcher`). Without it, matching falls back to the window title and lists only logins whose site name is the title's site-name part.
 
 ### Updating the Public Suffix List (pure `filcc` C23)
 
@@ -69,7 +72,7 @@ filcc -std=c23 -O2 -Wall -Wextra -Werror tools/gen_psl.c src/bw_idna.c -o gen_ps
 ```sh
 filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
   src/bw_json.c src/bw_crypto.c src/bw_api.c src/bw_store.c \
-  src/bw_vault.c src/bw_idna.c src/bw_psl.c src/bw_psl_data.c src/bw_session.c src/bw_ladybird.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c tests/test_all.c \
+  src/bw_vault.c src/bw_idna.c src/bw_psl.c src/bw_psl_data.c src/bw_session.c src/bw_keyhold.c src/bw_ladybird.c src/bw_atspi.c src/bw_x11.c src/bw_ttf.c src/bw_gui.c tests/test_all.c \
   -o test_all -lcurl -lcrypto -lssl -lsqlite3 -lm -lpthread && ./test_all
 ```
 

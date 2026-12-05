@@ -45,6 +45,9 @@ bool bw_session_persist(const bw_vault_t *v, const char *sync_json, const char *
     return ok;
 }
 
+/* After the user key is in place: account details, saved tokens and the cached vault. */
+static void finish_unlock(bw_vault_t *v, bw_stored_account_t *acct);
+
 bool bw_session_unlock(bw_vault_t *v, const char *db_path, const char *password,
                        char *err_buf, size_t err_cap) {
     if (!password || !password[0]) {
@@ -59,7 +62,39 @@ bool bw_session_unlock(bw_vault_t *v, const char *db_path, const char *password,
         bw_stored_account_free(&acct);
         return false;
     }
+    finish_unlock(v, &acct);
+    bw_stored_account_free(&acct);
+    return true;
+}
 
+bool bw_session_unlock_with_key(bw_vault_t *v, const char *db_path, const bw_symkey_t *user_key,
+                                char *err_buf, size_t err_cap) {
+    if (!user_key || !user_key->valid) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "no vault key");
+        return false;
+    }
+    bw_stored_account_t acct;
+    if (!bw_store_load(db_path, &acct, err_buf, err_cap)) return false;
+    /* The key must open this account's saved data (authenticated encryption), or it is
+       the wrong key: another account, or a store replaced since it was handed over. */
+    const char *probe = acct.sync_json_enc ? acct.sync_json_enc
+                      : acct.refresh_token_enc ? acct.refresh_token_enc : acct.access_token_enc;
+    char *pt = probe ? bw_decrypt_encstring_str(probe, user_key, NULL, 0) : NULL;
+    bool verified = pt != NULL;
+    bw_free_secret(pt);
+    if (!verified || !bw_vault_unlock_with_key(v, user_key, acct.protected_private_key, NULL,
+                                               err_buf, err_cap)) {
+        if (err_buf && err_cap && !verified) snprintf(err_buf, err_cap, "vault key does not match this account");
+        bw_stored_account_free(&acct);
+        return false;
+    }
+    finish_unlock(v, &acct);
+    bw_stored_account_free(&acct);
+    return true;
+}
+
+static void finish_unlock(bw_vault_t *v, bw_stored_account_t *acct_in) {
+    const bw_stored_account_t acct = *acct_in; /* borrowed; the caller frees it */
     free(v->server_url); v->server_url = bw_strdup(acct.server_url ? acct.server_url : BW_DEFAULT_SERVER);
     free(v->email); v->email = bw_strdup(acct.email);
     free(v->device_id); v->device_id = bw_strdup(acct.device_id);
@@ -84,8 +119,6 @@ bool bw_session_unlock(bw_vault_t *v, const char *db_path, const char *password,
             bw_free_secret(sj);
         }
     }
-    bw_stored_account_free(&acct);
-    return true;
 }
 
 bool bw_session_refresh_token(bw_vault_t *v, const char *db_path, char *err_buf, size_t err_cap) {

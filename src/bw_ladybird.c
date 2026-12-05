@@ -1,5 +1,6 @@
 #include "bw_ladybird.h"
 #include "bw_crypto.h"
+#include "bw_instance.h"
 #include "bw_json.h"
 #include "bw_vault.h"
 
@@ -181,9 +182,25 @@ bool bw_lb_launch_webdriver(bw_lb_conn_t *c,
                             const char *profile_path,
                             const char *initial_url) {
     bw_lb_close(c);
-    const char *bin = (driver_bin && driver_bin[0])
-                          ? driver_bin
-                          : "/opt/ladybird/usr/bin/ladybird-driver";
+    char discovered[512] = {0};
+    const char *bin = NULL;
+    if (driver_bin && driver_bin[0]) {
+        bin = driver_bin;
+    } else {
+        static const char *const DRIVER_FALLBACKS[] = {
+            "/opt/ladybird/usr/bin/ladybird-driver",
+            "/usr/local/bin/ladybird-driver",
+            "/usr/bin/ladybird-driver",
+            "/app/bin/ladybird-driver",
+            NULL
+        };
+        if (bw_find_executable("LADYBIRD_DRIVER_BIN", "ladybird-driver",
+                               DRIVER_FALLBACKS, discovered, sizeof(discovered))) {
+            bin = discovered;
+        } else {
+            bin = "ladybird-driver";
+        }
+    }
     if (port <= 0) port = BW_DEFAULT_WEBDRIVER_PORT;
 
     char port_str[16];

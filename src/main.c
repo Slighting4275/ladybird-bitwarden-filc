@@ -180,6 +180,9 @@ static int cmd_install(const char *self_exe) {
     snprintf(svc_path, sizeof(svc_path), "%s/ladybird-bw.service", svc_dir);
 
     const char *disp = getenv("DISPLAY");
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
+    const char *dbus_addr = getenv("DBUS_SESSION_BUS_ADDRESS");
     const char *xauth = getenv("XAUTHORITY");
     char xauth_fallback[512];
     if (!xauth || !xauth[0]) {
@@ -199,13 +202,18 @@ static int cmd_install(const char *self_exe) {
         "[Service]\n"
         "Type=simple\n"
         "Environment=DISPLAY=%s\n"
-        "Environment=XAUTHORITY=%s\n"
+        "Environment=XAUTHORITY=%s\n",
+        (disp && disp[0]) ? disp : ":0", xauth);
+    if (wl && wl[0]) fprintf(sf, "Environment=WAYLAND_DISPLAY=%s\n", wl);
+    if (xdg_rt && xdg_rt[0]) fprintf(sf, "Environment=XDG_RUNTIME_DIR=%s\n", xdg_rt);
+    if (dbus_addr && dbus_addr[0]) fprintf(sf, "Environment=DBUS_SESSION_BUS_ADDRESS=%s\n", dbus_addr);
+    fprintf(sf,
         "ExecStart=%s watch\n"
         "Restart=on-failure\n"
         "RestartSec=2\n\n"
         "[Install]\n"
         "WantedBy=default.target\n",
-        (disp && disp[0]) ? disp : ":0", xauth, abs_self);
+        abs_self);
     fclose(sf);
 
     /* 2. Install pure-C23 Ladybird launcher wrapper if compiled next to ladybird-bw */
@@ -252,7 +260,25 @@ static int cmd_install(const char *self_exe) {
         printf("Enabled & started systemd user service: ladybird-bw.service\n");
         printf("The Bitwarden extension will now automatically start whenever Ladybird runs and stop when Ladybird exits.\n");
     } else {
-        printf("Wrote %s (enable manually with: systemctl --user enable --now ladybird-bw.service)\n", svc_path);
+        /* Non-systemd Linux distros (Alpine, Void, OpenRC, Artix, etc.): install XDG autostart entry. */
+        char auto_dir[512], auto_path[560];
+        snprintf(auto_dir, sizeof(auto_dir), "%s/.config/autostart", home);
+        mkdir_p(auto_dir);
+        snprintf(auto_path, sizeof(auto_path), "%s/ladybird-bw.desktop", auto_dir);
+        FILE *af = fopen(auto_path, "w");
+        if (af) {
+            fprintf(af,
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                "Name=Bitwarden Extension Watcher for Ladybird\n"
+                "Exec=%s watch\n"
+                "X-GNOME-Autostart-enabled=true\n",
+                abs_self);
+            fclose(af);
+            printf("Installed XDG autostart entry for non-systemd sessions: %s\n", auto_path);
+        } else {
+            printf("Wrote %s (or start manually with: %s watch)\n", svc_path, abs_self);
+        }
     }
     return 0;
 }
@@ -266,12 +292,13 @@ static int cmd_uninstall(void) {
     char path[560];
     snprintf(path, sizeof(path), "%s/.config/systemd/user/ladybird-bw.service", home);
     remove(path);
+    snprintf(path, sizeof(path), "%s/.config/autostart/ladybird-bw.desktop", home);
+    remove(path);
     snprintf(path, sizeof(path), "%s/.local/share/applications/org.ladybird.Ladybird.desktop", home);
     remove(path);
     snprintf(path, sizeof(path), "%s/.local/bin/ladybird", home);
     unlink(path);
-    symlink("/opt/ladybird/usr/bin/ladybird", path);
-    printf("Uninstalled ladybird-bw auto-start service and restored ~/.local/bin/ladybird.\n");
+    printf("Uninstalled ladybird-bw auto-start service and removed ~/.local/bin/ladybird wrapper.\n");
     return 0;
 }
 

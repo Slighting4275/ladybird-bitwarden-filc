@@ -1459,6 +1459,34 @@ static void test_deepened_modules(void) {
     unsigned tf = bw_gui_timers_tick(200, 100, true, 1, &clip_exp);
     CHECK((tf & BW_TIMER_CLEAR_CLIP) && (tf & BW_TIMER_AUTO_LOCK) && clip_exp == 0,
           "gui_state: timers tick reports clipboard clear and auto-lock");
+
+    /* 5. Universal Linux portability: executable discovery, AT-SPI bus discovery, Wayland NULL-title tab */
+    char bin_found[256] = {0};
+    const char *fb[] = { "/bin/sh", NULL };
+    CHECK(bw_find_executable("BW_NONEXISTENT_OVERRIDE", "sh", fb, bin_found, sizeof(bin_found)) &&
+          bin_found[0] == '/',
+          "portability: bw_find_executable finds sh via PATH or fallback");
+    setenv("AT_SPI_BUS_ADDRESS", "unix:path=/tmp/test-atspi-bus", 1);
+    char bus_addr[256] = {0};
+    CHECK(bw_atspi_discover_bus_address(bus_addr, sizeof(bus_addr)) &&
+          strcmp(bus_addr, "unix:path=/tmp/test-atspi-bus") == 0,
+          "portability: bw_atspi_discover_bus_address honors AT_SPI_BUS_ADDRESS");
+    unsetenv("AT_SPI_BUS_ADDRESS");
+    mock_tab_ctx_t wl_mc = {
+        .title = NULL, .atspi_res = BW_ATSPI_URL,
+        .atspi_url = "https://gitlab.com/users/sign_in", .atspi_connected = true,
+        .fb_ok = false, .now = 2000
+    };
+    bw_tab_source_t wl_src = {
+        .ctx = &wl_mc, .get_window_title = NULL, .poll_atspi = mock_poll_atspi,
+        .find_fallback_tab = NULL, .has_fallback = false, .now_sec = mock_now
+    };
+    bw_tab_tracker_t wl_tt;
+    bw_tab_tracker_init(&wl_tt);
+    CHECK(bw_tab_tracker_refresh(&wl_tt, &wl_src) && wl_tt.active_tab.url &&
+          strcmp(wl_tt.active_tab.url, "https://gitlab.com/users/sign_in") == 0,
+          "portability: tab_tracker polls AT-SPI on pure Wayland without X11 window title");
+    bw_tab_tracker_free(&wl_tt);
 }
 
 int main(void) {

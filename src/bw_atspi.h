@@ -20,6 +20,10 @@ typedef enum {
     BW_ATSPI_ERROR       /* the bus connection failed; reconnect later */
 } bw_atspi_result_t;
 
+/* Discover the AT-SPI bus address without X11 (AT_SPI_BUS_ADDRESS -> session D-Bus
+   org.a11y.Bus.GetAddress -> $XDG_RUNTIME_DIR/at-spi/bus[_0]). Works on Wayland and X11. */
+bool bw_atspi_discover_bus_address(char *out, size_t cap);
+
 /* address: a D-Bus address such as the X root window's AT_SPI_BUS property
    ("unix:path=/run/user/1000/at-spi/bus_0,guid=..."). NULL on failure. */
 bw_atspi_t *bw_atspi_connect(const char *address, char *err, size_t err_cap);

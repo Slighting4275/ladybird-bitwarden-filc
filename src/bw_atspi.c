@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -563,19 +564,27 @@ static bw_atspi_result_t read_field(bw_atspi_t *a, const obj_t *field, char *out
 }
 
 /* The Ladybird window (AT-SPI frame) whose name is title; frame names are the window
-   titles. Never guesses: no exact match is "not found", and the next refresh retries. */
+   titles. When title is NULL (e.g. pure Wayland with no X11 _NET_WM_NAME), matches only
+   when there is a single Ladybird window on the bus — never guesses among multiple. */
 static bool find_frame(bw_atspi_t *a, const char *title, obj_t *out) {
-    if (!title[0]) return false;
+    if (title && !title[0]) return false;
     obj_t root = { .bus = "org.a11y.atspi.Registry", .path = "/org/a11y/atspi/accessible/root" };
     obj_t *apps = NULL;
     size_t napps = get_children(a, &root, &apps);
     bool found = false;
+    obj_t sole = {0};
+    size_t sole_count = 0;
     for (size_t i = 0; i < napps && !found && !a->broken; i++) {
         char name[256];
         if (!get_name(a, &apps[i], name, sizeof(name)) || strcmp(name, "Ladybird") != 0) continue;
         obj_t *frames = NULL;
         size_t nf = get_children(a, &apps[i], &frames);
         for (size_t f = 0; f < nf && !found && !a->broken; f++) {
+            if (!title) {
+                sole = frames[f];
+                sole_count++;
+                continue;
+            }
             char fname[512];
             if (get_name(a, &frames[f], fname, sizeof(fname)) && strcmp(fname, title) == 0) {
                 *out = frames[f];
@@ -585,7 +594,54 @@ static bool find_frame(bw_atspi_t *a, const char *title, obj_t *out) {
         free(frames);
     }
     free(apps);
+    if (!title && sole_count == 1) {
+        *out = sole;
+        found = true;
+    }
     return found;
+}
+
+bool bw_atspi_discover_bus_address(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+
+    const char *env = getenv("AT_SPI_BUS_ADDRESS");
+    if (env && env[0]) {
+        snprintf(out, cap, "%s", env);
+        return true;
+    }
+
+    const char *sess_addr = getenv("DBUS_SESSION_BUS_ADDRESS");
+    char sess_buf[512] = {0};
+    const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
+    if ((!sess_addr || !sess_addr[0]) && xdg_rt && xdg_rt[0]) {
+        snprintf(sess_buf, sizeof(sess_buf), "unix:path=%s/bus", xdg_rt);
+        sess_addr = sess_buf;
+    }
+    if (sess_addr && sess_addr[0]) {
+        bw_atspi_t *sb = bw_atspi_connect(sess_addr, NULL, 0);
+        if (sb) {
+            obj_t a11y = { .bus = "org.a11y.Bus", .path = "/org/a11y/bus" };
+            bool ok = get_string(sb, &a11y, "org.a11y.Bus", "GetAddress", NULL, NULL, out, cap) && out[0];
+            bw_atspi_close(sb);
+            if (ok) return true;
+            out[0] = '\0';
+        }
+    }
+
+    if (xdg_rt && xdg_rt[0]) {
+        static const char *const SUFFIXES[] = { "/at-spi/bus_0", "/at-spi/bus", NULL };
+        for (size_t i = 0; SUFFIXES[i]; i++) {
+            char sock[512];
+            snprintf(sock, sizeof(sock), "%s%s", xdg_rt, SUFFIXES[i]);
+            struct stat st;
+            if (stat(sock, &st) == 0 && S_ISSOCK(st.st_mode)) {
+                snprintf(out, cap, "unix:path=%s", sock);
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 bw_atspi_result_t bw_atspi_ladybird_url(bw_atspi_t *a, const char *window_title,
@@ -593,13 +649,16 @@ bw_atspi_result_t bw_atspi_ladybird_url(bw_atspi_t *a, const char *window_title,
     if (!a || !out || cap == 0) return BW_ATSPI_ERROR;
     out[0] = '\0';
     if (a->broken) return BW_ATSPI_ERROR;
-    const char *title = window_title ? window_title : "";
 
     /* Fast path: the window and field found last time, if that window still carries this
-       title (it changes with every page, like the X11 title) and the field still shows. */
+       title (or on Wayland where title is NULL, the cached field still shows). */
     if (a->have_cache) {
-        char fname[512];
-        if (get_name(a, &a->cache_frame, fname, sizeof(fname)) && strcmp(fname, title) == 0) {
+        bool title_ok = !window_title;
+        if (window_title) {
+            char fname[512];
+            title_ok = get_name(a, &a->cache_frame, fname, sizeof(fname)) && strcmp(fname, window_title) == 0;
+        }
+        if (title_ok) {
             bw_atspi_result_t r = read_field(a, &a->cache_field, out, cap);
             if (r != BW_ATSPI_NOT_FOUND) return a->broken ? BW_ATSPI_ERROR : r;
         }
@@ -608,7 +667,7 @@ bw_atspi_result_t bw_atspi_ladybird_url(bw_atspi_t *a, const char *window_title,
     if (a->broken) return BW_ATSPI_ERROR;
 
     obj_t frame;
-    if (!find_frame(a, title, &frame)) return a->broken ? BW_ATSPI_ERROR : BW_ATSPI_NOT_FOUND;
+    if (!find_frame(a, window_title, &frame)) return a->broken ? BW_ATSPI_ERROR : BW_ATSPI_NOT_FOUND;
     walk_t w = {0};
     walk(a, &frame, 0, &w);
     if (a->broken) return BW_ATSPI_ERROR;

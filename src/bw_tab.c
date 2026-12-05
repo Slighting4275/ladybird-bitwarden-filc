@@ -41,7 +41,7 @@ bool bw_tab_tracker_refresh(bw_tab_tracker_t *t, const bw_tab_source_t *src) {
 
     time_t now = src->now_sec ? src->now_sec(src->ctx) : time(NULL);
     bool from_atspi = false;
-    if (src->poll_atspi && t->window_title && now >= t->atspi_retry_at) {
+    if (src->poll_atspi && now >= t->atspi_retry_at) {
         char url[4096] = {0};
         bool connected = true;
         bw_atspi_result_t r = src->poll_atspi(src->ctx, t->window_title, url, sizeof(url), &connected);
@@ -104,10 +104,17 @@ static bw_atspi_result_t prod_poll_atspi(void *ctx, const char *window_title,
                                          char *url_out, size_t url_cap, bool *out_connected) {
     bw_tab_prod_ctx_t *p = (bw_tab_prod_ctx_t *)ctx;
     *out_connected = false;
-    if (!p || !p->embedded || !p->lb_xid || !p->x11 || !p->atspi_slot) return BW_ATSPI_NOT_FOUND;
+    if (!p || !p->atspi_slot) return BW_ATSPI_NOT_FOUND;
+    if (p->embedded && (!p->lb_xid || !window_title)) return BW_ATSPI_NOT_FOUND;
     if (!*p->atspi_slot) {
-        char *addr = bw_x11_get_root_string(p->x11, "AT_SPI_BUS");
-        if (addr) *p->atspi_slot = bw_atspi_connect(addr, NULL, 0);
+        char *addr = (p->x11) ? bw_x11_get_root_string(p->x11, "AT_SPI_BUS") : NULL;
+        char discovered[512] = {0};
+        const char *use_addr = addr;
+        if ((!use_addr || !use_addr[0]) &&
+            bw_atspi_discover_bus_address(discovered, sizeof(discovered))) {
+            use_addr = discovered;
+        }
+        if (use_addr && use_addr[0]) *p->atspi_slot = bw_atspi_connect(use_addr, NULL, 0);
         free(addr);
         if (!*p->atspi_slot) return BW_ATSPI_NOT_FOUND;
     }
@@ -134,6 +141,8 @@ bw_tab_source_t bw_tab_prod_source(bw_tab_prod_ctx_t *pctx) {
     s.ctx = pctx;
     if (pctx && pctx->embedded && pctx->x11) {
         s.get_window_title = prod_get_title;
+    }
+    if (pctx && pctx->atspi_slot) {
         s.poll_atspi = prod_poll_atspi;
     }
     if (pctx && pctx->lb && pctx->lb->mode != BW_LB_NONE) {

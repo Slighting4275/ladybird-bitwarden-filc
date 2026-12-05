@@ -113,9 +113,10 @@ int bw_tui_run(bw_vault_t *vault,
         init_pair(6, COLOR_WHITE, COLOR_BLACK);  /* Footer bar */
     }
 
+    bw_atspi_t *atspi = NULL;
     bw_tab_tracker_t tab;
     bw_tab_tracker_init(&tab);
-    bw_tab_prod_ctx_t tab_pctx = { .lb = lb };
+    bw_tab_prod_ctx_t tab_pctx = { .atspi_slot = &atspi, .lb = lb };
     bw_tab_source_t tab_src = bw_tab_prod_source(&tab_pctx);
     bw_tab_tracker_refresh(&tab, &tab_src);
 
@@ -135,7 +136,7 @@ int bw_tui_run(bw_vault_t *vault,
 
     while (running) {
         time_t now = time(NULL);
-        if (lb && lb->mode != BW_LB_NONE && (now - last_tab_poll) >= 2) {
+        if ((now - last_tab_poll) >= 2) {
             if (bw_tab_tracker_refresh(&tab, &tab_src) && !search_mode) {
                 status_msg[0] = '\0';
                 refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
@@ -322,14 +323,12 @@ int bw_tui_run(bw_vault_t *vault,
                 reveal_pass = !reveal_pass;
                 break;
             case 'r':
-                if (lb && lb->mode != BW_LB_NONE) {
-                    bw_tab_tracker_refresh(&tab, &tab_src);
-                    refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
-                    if (tab.active_tab.url)
-                        snprintf(status_msg, sizeof(status_msg), "Refreshed active Ladybird tab.");
-                    else
-                        snprintf(status_msg, sizeof(status_msg), "Tab refresh failed: %s", lb->last_error);
-                }
+                bw_tab_tracker_refresh(&tab, &tab_src);
+                refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
+                if (tab.active_tab.url)
+                    snprintf(status_msg, sizeof(status_msg), "Refreshed active Ladybird tab.");
+                else
+                    snprintf(status_msg, sizeof(status_msg), "No active Ladybird tab URL found.");
                 break;
             case '\n':
             case '\r':
@@ -455,6 +454,7 @@ int bw_tui_run(bw_vault_t *vault,
 
     bw_memzero(status_msg, sizeof(status_msg));
     free(rows);
+    bw_atspi_close(atspi);
     bw_tab_tracker_free(&tab);
     endwin();
     return 0;

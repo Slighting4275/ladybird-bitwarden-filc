@@ -161,3 +161,48 @@ void bw_instance_stop_child(pid_t pid) {
         waitpid(pid, NULL, 0);
     }
 }
+
+static bool is_exec_file(const char *path) {
+    struct stat st;
+    return path && path[0] && stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+}
+
+bool bw_find_executable(const char *env_override, const char *name,
+                        const char *const *fallbacks, char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    if (env_override && env_override[0]) {
+        const char *ov = getenv(env_override);
+        if (is_exec_file(ov)) {
+            snprintf(out, cap, "%s", ov);
+            return true;
+        }
+    }
+    const char *path_env = getenv("PATH");
+    if (name && name[0] && path_env && path_env[0]) {
+        const char *p = path_env;
+        while (*p) {
+            const char *colon = strchr(p, ':');
+            size_t len = colon ? (size_t)(colon - p) : strlen(p);
+            if (len > 0 && len + strlen(name) + 2 < cap) {
+                char cand[1024];
+                snprintf(cand, sizeof(cand), "%.*s/%s", (int)len, p, name);
+                if (is_exec_file(cand)) {
+                    snprintf(out, cap, "%s", cand);
+                    return true;
+                }
+            }
+            if (!colon) break;
+            p = colon + 1;
+        }
+    }
+    if (fallbacks) {
+        for (size_t i = 0; fallbacks[i]; i++) {
+            if (is_exec_file(fallbacks[i])) {
+                snprintf(out, cap, "%s", fallbacks[i]);
+                return true;
+            }
+        }
+    }
+    return false;
+}

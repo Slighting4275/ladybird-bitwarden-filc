@@ -13,6 +13,11 @@ All notable changes to **ladybird-bitwarden-filc** are documented in this file.
 - **Repository tooling & docs:** Added `AGENTS.md`, `CODING_STANDARDS.md`, `.gitignore`, and `.gitattributes` (marking generated `src/bw_psl_data.c` as `linguist-generated=true -diff`).
 
 ### Added
+- **Universal Linux support (X11, Wayland/XWayland, pure Wayland, non-systemd):**
+  - Dynamic `ladybird` / `ladybird-driver` binary discovery (`LADYBIRD_BIN`/`LADYBIRD_DRIVER_BIN` → `$PATH` skipping self → `/opt/ladybird/usr/bin`, `/usr/local/bin`, `/usr/bin`, `/app/bin`) in `src/ladybird_launcher.c` and `src/bw_instance.c`.
+  - Automatic XWayland bridge (`QT_QPA_PLATFORM=xcb` when `WAYLAND_DISPLAY` and `DISPLAY` are both set, overridable via `LADYBIRD_BW_NATIVE_WAYLAND=1`) so the embedded toolbar shield and popup work on Wayland desktops.
+  - X11-independent AT-SPI bus discovery (`bw_atspi_discover_bus_address`: `AT_SPI_BUS_ADDRESS` → session D-Bus `org.a11y.Bus.GetAddress` → `$XDG_RUNTIME_DIR/at-spi/bus_0`) and single-window NULL-title matching so pure Wayland TUI sessions read Ladybird's active tab URL without DevTools.
+  - Non-systemd XDG Autostart fallback (`~/.config/autostart/ladybird-bw.desktop`) in `./ladybird-bw install`, Wayland/D-Bus env propagation in `ladybird-bw.service`, and expanded cross-distro TTF font search paths.
 - **Exact tab URL over AT-SPI without DevTools (`src/bw_atspi.c`):** Plain-C23 D-Bus client reading Ladybird's Qt accessibility tree over `AT_SPI_BUS`, removing `--devtools=6000` from `ladybird-launcher` so Ladybird no longer shows the "DevTools is enabled on port 6000" banner or opens a local debug port.
 - **Unlock once per desktop session (`src/bw_keyhold.c`):** `ladybird-bw watch` holds the vault key in RAM only (never on disk) between Ladybird windows and hands it to the next extension instance over a private socketpair; default `vault_timeout_min` set to `0` (session-scoped unless configured otherwise in Settings).
 - **Per-item cipher key encryption (`src/bw_vault.c`, `src/bw_api.c`):** Unwraps per-cipher `key` fields on sync, decrypts fields with the item key, preserves wrapped keys on edit, and refuses editing items whose key could not be unwrapped.

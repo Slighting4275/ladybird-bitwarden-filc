@@ -60,6 +60,13 @@ filcc -std=c23 -O2 -Wall -Wextra -Werror tools/gen_psl.c src/bw_idna.c -o gen_ps
 ./gen_psl public_suffix_list.dat > src/bw_psl_data.c
 ```
 
+## Linux Compatibility (X11, Wayland, Any Distro)
+
+- **X11 desktops (GNOME, KDE, XFCE, i3, Openbox, etc.):** Full native toolbar shield, anchored dropdown popup, AT-SPI tab URL reading, and `XTEST` autofill.
+- **Wayland desktops with XWayland (GNOME Wayland, KDE Plasma Wayland, Hyprland, Sway, etc.):** `ladybird-launcher` automatically runs Ladybird via XWayland (`QT_QPA_PLATFORM=xcb`) when `DISPLAY` is available, giving the exact same embedded toolbar shield, popup, and autofill. Set `LADYBIRD_BW_NATIVE_WAYLAND=1` (or `QT_QPA_PLATFORM=wayland`) to force native Wayland.
+- **Pure Wayland (no XWayland) / headless terminals:** Automatically falls back to the ncurses TUI (`./ladybird-bw`), reading Ladybird's active tab URL over AT-SPI via D-Bus (`org.a11y.Bus.GetAddress` / `$XDG_RUNTIME_DIR/at-spi/bus_0`) and copying via `wl-copy`.
+- **Any Linux distro & init system:** `ladybird-launcher` and `ladybird-bw` auto-discover `ladybird` and `ladybird-driver` via `LADYBIRD_BIN`/`LADYBIRD_DRIVER_BIN`, `$PATH`, and standard install paths (`/opt/ladybird/usr/bin`, `/usr/local/bin`, `/usr/bin`, `/app/bin`). `./ladybird-bw install` enables `systemd --user` when available and falls back to XDG Autostart (`~/.config/autostart/ladybird-bw.desktop`) on non-systemd distros (Alpine, Void, Gentoo OpenRC, Artix, Devuan).
+
 ## Auto-Start With Ladybird & Auto-Stop On Exit
 
 ```sh

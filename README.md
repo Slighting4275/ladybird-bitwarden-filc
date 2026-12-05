@@ -76,6 +76,22 @@ filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -We
   -o test_all -lcurl -lcrypto -lssl -lsqlite3 -lm -lpthread && ./test_all
 ```
 
+## Module Architecture
+
+| Module | Responsibility |
+| --- | --- |
+| `src/bw_session.c` | Deep session lifecycle: login, Email 2FA, unlock, typed 401 refresh-retry, sync, and cipher create/update/delete |
+| `src/bw_tab.c` | Deep active-tab tracker: X11 title → AT-SPI backoff/editing-hold → DevTools/WebDriver fallback + single stale-URL clear invariant |
+| `src/bw_keyhold.c` | Memory-only session key handoff over `AF_UNIX` `SOCK_SEQPACKET` (watcher holder + child adoption/reporting + undumpable hardening) |
+| `src/bw_instance.c` | Single-instance coordination: XDG state directory, atomic pidfile takeover/release, detach markers, bounded child stop |
+| `src/bw_gui_state.c` | Headless GUI state & actions: UTF-8 text editing, row filtering, truncation preservation, clipboard/auto-lock timers |
+| `src/bw_gui.c` / `src/bw_x11.c` / `src/bw_ttf.c` | Pure-C23 X11 wire-protocol toolbar shield, dropdown popup, software renderer, and TTF text |
+| `src/bw_atspi.c` / `src/bw_ladybird.c` | Pure-C23 D-Bus AT-SPI address-bar client + optional WebDriver/DevTools fallback |
+| `src/bw_vault.c` / `src/bw_psl.c` / `src/bw_idna.c` | Vault decryption (including per-item cipher keys) and official Bitwarden URI matching |
+| `src/bw_crypto.c` / `src/bw_store.c` / `src/bw_api.c` / `src/bw_json.c` | PBKDF2/Argon2id/AES-CBC-HMAC/RSA-OAEP crypto, `0600` SQLite store, Bitwarden HTTPS client, JSON parser |
+
+See [CHANGELOG.md](CHANGELOG.md) for the full release history.
+
 ## Usage
 
 ```sh

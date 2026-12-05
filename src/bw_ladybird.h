@@ -55,6 +55,9 @@ bool bw_lb_connect_webdriver(bw_lb_conn_t *c,
 bool bw_lb_connect_devtools(bw_lb_conn_t *c,
                             const char *host,
                             int port);
+/* Connected-fd seam: takes ownership of a connected stream fd, performs the DevTools
+   RDP root greeting handshake, and switches c into BW_LB_DEVTOOLS mode. */
+bool bw_lb_connect_devtools_fd(bw_lb_conn_t *c, int fd);
 
 bool bw_lb_navigate(bw_lb_conn_t *c, const char *url);
 

@@ -107,4 +107,19 @@ bw_api_status_t bw_api_soft_delete_cipher(const char *server_url,
                                           const char *cipher_id,
                                           char *err_buf, size_t err_cap);
 
+/* Optional HTTP transport seam for in-process testing (NULL restores libcurl default). */
+typedef bool (*bw_api_http_fn)(void *ctx,
+                               const char *method,
+                               const char *url,
+                               const char *content_type,
+                               const char *bearer_token,
+                               const char *extra_header,
+                               const char *body,
+                               long *out_status,
+                               char **out_body,
+                               size_t *out_body_len,
+                               char *err_buf, size_t err_cap);
+
+void bw_api_set_http_transport(bw_api_http_fn fn, void *ctx);
+
 #endif

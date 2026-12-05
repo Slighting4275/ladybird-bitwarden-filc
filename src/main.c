@@ -589,7 +589,7 @@ int main(int argc, char **argv) {
             } else {
                 bw_lb_conn_t lb;
                 bw_lb_init(&lb);
-                rc = bw_tui_run(&vault, &lb, db_path, bw_session_sync);
+                rc = bw_tui_run(&vault, &lb, db_path);
                 bw_lb_close(&lb);
             }
             bw_vault_free(&vault);
@@ -752,7 +752,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Error: %s\n", lb.last_error);
                 rc = 1;
             } else {
-                rc = bw_tui_run(&vault, &lb, db_path, bw_session_sync);
+                rc = bw_tui_run(&vault, &lb, db_path);
             }
         } else {
             daemonize_if_requested(foreground);
@@ -803,7 +803,7 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Error: %s\n", err);
                 rc = 1;
             } else {
-                rc = bw_tui_run(&vault, &lb, db_path, bw_session_sync);
+                rc = bw_tui_run(&vault, &lb, db_path);
             }
         } else {
             daemonize_if_requested(foreground);

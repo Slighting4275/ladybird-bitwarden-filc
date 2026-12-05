@@ -1646,6 +1646,104 @@ static void test_round2_deepenings(void) {
     CHECK(bw_x11_connect_fd(-1, 0, false, NULL, 0) == NULL, "x11: connect_fd(-1) returns NULL");
 }
 
+static bool fake_api_http(void *ctx, const char *method, const char *url,
+                          const char *ct, const char *bearer, const char *extra,
+                          const char *body, long *out_status, char **out_body,
+                          size_t *out_len, char *err, size_t err_cap) {
+    (void)ct; (void)bearer; (void)extra; (void)err; (void)err_cap;
+    int *calls = (int *)ctx;
+    (*calls)++;
+    if (strcmp(method, "POST") == 0 && strstr(url, "/accounts/prelogin")) {
+        *out_status = 200;
+        *out_body = bw_strdup("{\"kdf\":0,\"kdfIterations\":600000}");
+    } else if (strcmp(method, "POST") == 0 && strstr(url, "/connect/token") &&
+               body && strstr(body, "refresh_token=bad%2Brt")) {
+        *out_status = 400;
+        *out_body = bw_strdup("{\"error\":\"invalid_grant\"}");
+    } else {
+        *out_status = 404;
+        *out_body = bw_strdup("{}");
+    }
+    *out_len = strlen(*out_body);
+    return true;
+}
+
+static void *fake_devtools_peer(void *arg) {
+    int fd = *(int *)arg;
+    const char *hello_json = "{\"from\":\"root\",\"applicationType\":\"browser\"}";
+    char pkt[256];
+    int n1 = snprintf(pkt, sizeof(pkt), "%zu:%s", strlen(hello_json), hello_json);
+    if (n1 > 0) (void)!write(fd, pkt, (size_t)n1);
+    char buf[512];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    if (n > 0) {
+        const char *tabs_json =
+            "{\"from\":\"root\",\"tabs\":["
+            "{\"actor\":\"t1\",\"title\":\"GitHub\",\"url\":\"https://github.com/login\"}]}";
+        int n2 = snprintf(pkt, sizeof(pkt), "%zu:%s", strlen(tabs_json), tabs_json);
+        if (n2 > 0) (void)!write(fd, pkt, (size_t)n2);
+    }
+    close(fd);
+    return NULL;
+}
+
+static void test_round3_deepenings(void) {
+    /* 1. bw_api HTTP transport seam + pure C23 percent-encoding (no sockets/threads) */
+    int api_calls = 0;
+    bw_api_set_http_transport(fake_api_http, &api_calls);
+    bw_kdf_params_t kdf;
+    char err[128] = {0};
+    CHECK(bw_api_prelogin("https://vault.bitwarden.com", "alice@example.com", &kdf, err, sizeof(err)) &&
+          kdf.kdf == BW_KDF_PBKDF2_SHA256 && kdf.iterations == 600000,
+          "bw_api: in-memory HTTP transport seam handles prelogin");
+    char *nat = NULL, *nrt = NULL;
+    CHECK(bw_api_refresh_token("https://vault.bitwarden.com", "bad+rt", &nat, &nrt, err, sizeof(err)) == BW_REFRESH_INVALID_GRANT,
+          "bw_api: pure C23 percent-encoder encodes '+' and maps invalid_grant");
+    bw_api_set_http_transport(NULL, NULL);
+
+    /* 2. bw_ladybird DevTools RDP connected-fd seam over local socketpair */
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "devtools_fd: socketpair");
+    pthread_t dt_th;
+    pthread_create(&dt_th, NULL, fake_devtools_peer, &sv[1]);
+    bw_lb_conn_t dl;
+    bw_lb_init(&dl);
+    CHECK(bw_lb_connect_devtools_fd(&dl, sv[0]) && dl.mode == BW_LB_DEVTOOLS,
+          "devtools_fd: handshake succeeds over local socketpair");
+    bw_browser_tab_t *tabs = NULL;
+    size_t tcnt = 0;
+    CHECK(bw_lb_list_tabs(&dl, &tabs, &tcnt) && tcnt == 1 &&
+          strcmp(tabs[0].url, "https://github.com/login") == 0,
+          "devtools_fd: listTabs decodes RDP framing without live Ladybird");
+    bw_lb_free_tabs(tabs, tcnt);
+    bw_lb_close(&dl);
+    pthread_join(dt_th, NULL);
+
+    /* 3. Deepened bw_gui_state: XTEST guard, 2FA challenge selection, generator history */
+    CHECK(!bw_gui_xtest_safe_for_tab("New Tab - Ladybird", NULL), "gui_state: XTEST refuses New Tab");
+    CHECK(!bw_gui_xtest_safe_for_tab("About", "about:blank"), "gui_state: XTEST refuses about:blank");
+    CHECK(bw_gui_xtest_safe_for_tab("GitHub - Ladybird", "https://github.com/login"),
+          "gui_state: XTEST allows real login page");
+
+    int offered[2] = { 1, 0 };
+    int provs[4] = {0};
+    size_t pcnt = 0;
+    int chosen = 0;
+    bool send_email = false;
+    bw_gui_2fa_apply_challenge(false, offered, 2, provs, &pcnt, &chosen, &send_email);
+    CHECK(pcnt == 2 && chosen == 1 && send_email, "gui_state: 2FA entry picks first provider and triggers Email 2FA");
+    chosen = 0;
+    bw_gui_2fa_apply_challenge(true, offered, 2, provs, &pcnt, &chosen, &send_email);
+    CHECK(chosen == 0 && !send_email, "gui_state: 2FA retry preserves user choice and does not resend email");
+
+    char gcur[GEN_HIST_BUF] = "first-pw";
+    char ghist[GEN_HIST_MAX][GEN_HIST_BUF] = {{0}};
+    size_t ghcnt = 0;
+    bw_gui_gen_push_history(gcur, ghist, &ghcnt, "second-pw");
+    CHECK(ghcnt == 1 && strcmp(gcur, "second-pw") == 0 && strcmp(ghist[0], "first-pw") == 0,
+          "gui_state: generator history shifts previous password");
+}
+
 int main(void) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     test_json();
@@ -1662,6 +1760,7 @@ int main(void) {
     test_key_handoff();
     test_deepened_modules();
     test_round2_deepenings();
+    test_round3_deepenings();
     test_api_crud_and_auth();
     test_e2e_real_ladybird_webdriver();
     test_e2e_real_ladybird_devtools();

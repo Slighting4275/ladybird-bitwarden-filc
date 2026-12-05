@@ -2,6 +2,7 @@
 #include "bw_crypto.h"
 #include "bw_vault.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -272,4 +273,48 @@ bool bw_gui_confirm_delete_click(bool *confirm_del, size_t *confirm_idx, size_t 
     }
     *confirm_del = false;
     return true;
+}
+
+bool bw_gui_xtest_safe_for_tab(const char *window_title, const char *tab_url) {
+    if (window_title && (strcmp(window_title, "New Tab - Ladybird") == 0 ||
+                         strcmp(window_title, "Ladybird") == 0)) {
+        return false;
+    }
+    if (tab_url && strncmp(tab_url, "about:", 6) == 0) {
+        return false;
+    }
+    return true;
+}
+
+void bw_gui_2fa_apply_challenge(bool was_on_tfa,
+                                const int *offered, size_t offered_count,
+                                int out_providers[4], size_t *out_provider_count,
+                                int *io_chosen_provider,
+                                bool *out_should_send_email) {
+    size_t n = offered_count > 4 ? 4 : offered_count;
+    for (size_t i = 0; i < n; i++) out_providers[i] = offered[i];
+    if (out_provider_count) *out_provider_count = n;
+    int prev = io_chosen_provider ? *io_chosen_provider : 0;
+    bool prev_offered = false;
+    for (size_t i = 0; i < n; i++) {
+        if (out_providers[i] == prev) prev_offered = true;
+    }
+    int next = (was_on_tfa && prev_offered) ? prev : (n > 0 ? out_providers[0] : 0);
+    if (io_chosen_provider) *io_chosen_provider = next;
+    if (out_should_send_email) *out_should_send_email = (!was_on_tfa && next == 1);
+}
+
+void bw_gui_gen_push_history(char gen_current[GEN_HIST_BUF],
+                             char gen_history[GEN_HIST_MAX][GEN_HIST_BUF],
+                             size_t *gen_hist_count,
+                             const char *new_pw) {
+    if (!gen_current || !gen_history || !gen_hist_count || !new_pw) return;
+    if (gen_current[0]) {
+        for (size_t i = GEN_HIST_MAX - 1; i > 0; i--) {
+            memcpy(gen_history[i], gen_history[i - 1], GEN_HIST_BUF);
+        }
+        snprintf(gen_history[0], GEN_HIST_BUF, "%s", gen_current);
+        if (*gen_hist_count < GEN_HIST_MAX) (*gen_hist_count)++;
+    }
+    snprintf(gen_current, GEN_HIST_BUF, "%s", new_pw);
 }

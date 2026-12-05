@@ -80,6 +80,14 @@ static void free_curl_headers(struct curl_slist *headers) {
     curl_slist_free_all(headers);
 }
 
+static bw_api_http_fn g_http_transport = NULL;
+static void *g_http_transport_ctx = NULL;
+
+void bw_api_set_http_transport(bw_api_http_fn fn, void *ctx) {
+    g_http_transport = fn;
+    g_http_transport_ctx = ctx;
+}
+
 static bool http_request(const char *method,
                          const char *url,
                          const char *content_type,
@@ -88,6 +96,12 @@ static bool http_request(const char *method,
                          const char *body,
                          bw_http_resp_t *out) {
     memset(out, 0, sizeof(*out));
+    if (g_http_transport) {
+        return g_http_transport(g_http_transport_ctx, method, url, content_type,
+                                bearer_token, extra_header, body,
+                                &out->http_status, &out->body, &out->body_len,
+                                out->error, sizeof(out->error));
+    }
     CURL *curl = curl_easy_init();
     if (!curl) {
         snprintf(out->error, sizeof(out->error), "curl_easy_init failed");
@@ -163,14 +177,24 @@ static bool http_request(const char *method,
     return true;
 }
 
-static bool append_form_kv(CURL *curl, bw_strbuf_t *sb, const char *k, const char *v) {
+static bool append_pct_encoded(bw_strbuf_t *sb, const char *s) {
+    static const char HEX[] = "0123456789ABCDEF";
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        unsigned char c = *p;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            if (!bw_sb_append_ch(sb, (char)c)) return false;
+        } else {
+            char enc[4] = { '%', HEX[c >> 4], HEX[c & 0x0F], '\0' };
+            if (!bw_sb_append_n(sb, enc, 3)) return false;
+        }
+    }
+    return true;
+}
+
+static bool append_form_kv(bw_strbuf_t *sb, const char *k, const char *v) {
     if (sb->len > 0 && !bw_sb_append_ch(sb, '&')) return false;
-    char *ek = curl_easy_escape(curl, k, 0);
-    char *ev = curl_easy_escape(curl, v ? v : "", 0);
-    bool ok = ek && ev && bw_sb_append(sb, ek) && bw_sb_append_ch(sb, '=') && bw_sb_append(sb, ev);
-    if (ek) { bw_memzero(ek, strlen(ek)); curl_free(ek); }
-    if (ev) { bw_memzero(ev, strlen(ev)); curl_free(ev); }
-    return ok;
+    return append_pct_encoded(sb, k) && bw_sb_append_ch(sb, '=') && append_pct_encoded(sb, v);
 }
 
 bool bw_api_prelogin(const char *server_url,
@@ -307,33 +331,26 @@ bool bw_api_login_password(const char *server_url,
     char url[600];
     snprintf(url, sizeof(url), "%s/connect/token", id_base);
 
-    CURL *esc_curl = curl_easy_init();
-    if (!esc_curl) {
-        snprintf(out_resp->error, sizeof(out_resp->error), "curl init failed");
-        return false;
-    }
-
     bw_strbuf_t form;
     bw_sb_init(&form);
-    append_form_kv(esc_curl, &form, "scope", "api offline_access");
-    append_form_kv(esc_curl, &form, "client_id", "browser");
-    append_form_kv(esc_curl, &form, "deviceType", "2");
-    append_form_kv(esc_curl, &form, "deviceIdentifier", device_id ? device_id : "ladybird-filc-0001");
-    append_form_kv(esc_curl, &form, "deviceName", "Ladybird-FilC");
-    append_form_kv(esc_curl, &form, "grant_type", "password");
-    append_form_kv(esc_curl, &form, "username", email);
-    append_form_kv(esc_curl, &form, "password", master_password_hash);
+    append_form_kv(&form, "scope", "api offline_access");
+    append_form_kv(&form, "client_id", "browser");
+    append_form_kv(&form, "deviceType", "2");
+    append_form_kv(&form, "deviceIdentifier", device_id ? device_id : "ladybird-filc-0001");
+    append_form_kv(&form, "deviceName", "Ladybird-FilC");
+    append_form_kv(&form, "grant_type", "password");
+    append_form_kv(&form, "username", email);
+    append_form_kv(&form, "password", master_password_hash);
     if (two_factor_provider >= 0 && two_factor_token && two_factor_token[0]) {
         char pbuf[16];
         snprintf(pbuf, sizeof(pbuf), "%d", two_factor_provider);
-        append_form_kv(esc_curl, &form, "twoFactorProvider", pbuf);
-        append_form_kv(esc_curl, &form, "twoFactorToken", two_factor_token);
-        append_form_kv(esc_curl, &form, "twoFactorRemember", "0");
+        append_form_kv(&form, "twoFactorProvider", pbuf);
+        append_form_kv(&form, "twoFactorToken", two_factor_token);
+        append_form_kv(&form, "twoFactorRemember", "0");
     }
     if (new_device_otp && new_device_otp[0]) {
-        append_form_kv(esc_curl, &form, "newDeviceOtp", new_device_otp);
+        append_form_kv(&form, "newDeviceOtp", new_device_otp);
     }
-    curl_easy_cleanup(esc_curl);
 
     char *email_b64 = bw_b64url_encode((const uint8_t *)email, strlen(email));
     char auth_email_hdr[512];
@@ -440,18 +457,15 @@ bool bw_api_login_apikey(const char *server_url,
     char url[600];
     snprintf(url, sizeof(url), "%s/connect/token", id_base);
 
-    CURL *esc_curl = curl_easy_init();
-    if (!esc_curl) return false;
     bw_strbuf_t form;
     bw_sb_init(&form);
-    append_form_kv(esc_curl, &form, "scope", "api");
-    append_form_kv(esc_curl, &form, "grant_type", "client_credentials");
-    append_form_kv(esc_curl, &form, "client_id", client_id);
-    append_form_kv(esc_curl, &form, "client_secret", client_secret);
-    append_form_kv(esc_curl, &form, "deviceType", "2");
-    append_form_kv(esc_curl, &form, "deviceIdentifier", device_id ? device_id : "ladybird-filc-0001");
-    append_form_kv(esc_curl, &form, "deviceName", "Ladybird-FilC");
-    curl_easy_cleanup(esc_curl);
+    append_form_kv(&form, "scope", "api");
+    append_form_kv(&form, "grant_type", "client_credentials");
+    append_form_kv(&form, "client_id", client_id);
+    append_form_kv(&form, "client_secret", client_secret);
+    append_form_kv(&form, "deviceType", "2");
+    append_form_kv(&form, "deviceIdentifier", device_id ? device_id : "ladybird-filc-0001");
+    append_form_kv(&form, "deviceName", "Ladybird-FilC");
 
     bw_http_resp_t resp;
     bool ok = http_request("POST", url, "application/x-www-form-urlencoded",
@@ -480,14 +494,11 @@ bw_refresh_status_t bw_api_refresh_token(const char *server_url,
     char url[600];
     snprintf(url, sizeof(url), "%s/connect/token", id_base);
 
-    CURL *esc_curl = curl_easy_init();
-    if (!esc_curl) return BW_REFRESH_ERR;
     bw_strbuf_t form;
     bw_sb_init(&form);
-    append_form_kv(esc_curl, &form, "grant_type", "refresh_token");
-    append_form_kv(esc_curl, &form, "client_id", "browser");
-    append_form_kv(esc_curl, &form, "refresh_token", refresh_token);
-    curl_easy_cleanup(esc_curl);
+    append_form_kv(&form, "grant_type", "refresh_token");
+    append_form_kv(&form, "client_id", "browser");
+    append_form_kv(&form, "refresh_token", refresh_token);
 
     bw_http_resp_t resp;
     bool ok = http_request("POST", url, "application/x-www-form-urlencoded",

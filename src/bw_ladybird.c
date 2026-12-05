@@ -408,6 +408,27 @@ static bw_json_val_t *rdp_recv_packet(int fd) {
     return v;
 }
 
+bool bw_lb_connect_devtools_fd(bw_lb_conn_t *c, int fd) {
+    if (!c || fd < 0) return false;
+    bw_lb_close(c);
+    struct timeval tv = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    /* Consume root greeting packet */
+    bw_json_val_t *hello = rdp_recv_packet(fd);
+    if (!hello) {
+        close(fd);
+        snprintf(c->last_error, sizeof(c->last_error), "failed to read DevTools handshake");
+        return false;
+    }
+    bw_json_free(hello);
+
+    c->mode = BW_LB_DEVTOOLS;
+    c->devtools_fd = fd;
+    return true;
+}
+
 bool bw_lb_connect_devtools(bw_lb_conn_t *c, const char *host, int port) {
     bw_lb_close(c);
     const char *h = (host && host[0]) ? host : "127.0.0.1";
@@ -444,20 +465,9 @@ bool bw_lb_connect_devtools(bw_lb_conn_t *c, const char *host, int port) {
                  h, p, p);
         return false;
     }
-
-    /* Consume root greeting packet */
-    bw_json_val_t *hello = rdp_recv_packet(fd);
-    if (!hello) {
-        close(fd);
-        snprintf(c->last_error, sizeof(c->last_error), "failed to read DevTools handshake");
-        return false;
-    }
-    bw_json_free(hello);
-
-    c->mode = BW_LB_DEVTOOLS;
+    if (!bw_lb_connect_devtools_fd(c, fd)) return false;
     snprintf(c->host, sizeof(c->host), "%s", h);
     c->port = p;
-    c->devtools_fd = fd;
     return true;
 }
 

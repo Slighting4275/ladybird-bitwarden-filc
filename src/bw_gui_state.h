@@ -94,4 +94,24 @@ bw_gui_embedded_geom_t bw_gui_compute_embedded_geometry(int lb_w, int lb_h, int 
    second click on the same cipher index disarms and returns true. */
 bool bw_gui_confirm_delete_click(bool *confirm_del, size_t *confirm_idx, size_t clicked_idx);
 
+/* XTEST autofill safety guard: refuses blank/New Tab/about: pages so plaintext passwords
+   never get typed into the address bar. */
+bool bw_gui_xtest_safe_for_tab(const char *window_title, const char *tab_url);
+
+/* 2FA challenge selection: updates provider list and chosen provider (preserving the user's
+   choice on retry if still offered). Sets *out_should_send_email when entering Email 2FA. */
+void bw_gui_2fa_apply_challenge(bool was_on_tfa,
+                                const int *offered, size_t offered_count,
+                                int out_providers[4], size_t *out_provider_count,
+                                int *io_chosen_provider,
+                                bool *out_should_send_email);
+
+/* Password generator history ring push (shifts previous password into history[0]). */
+#define GEN_HIST_MAX 6
+#define GEN_HIST_BUF 256
+void bw_gui_gen_push_history(char gen_current[GEN_HIST_BUF],
+                             char gen_history[GEN_HIST_MAX][GEN_HIST_BUF],
+                             size_t *gen_hist_count,
+                             const char *new_pw);
+
 #endif

@@ -1,6 +1,7 @@
 #include "bw_tui.h"
 #include "bw_clipboard.h"
 #include "bw_crypto.h"
+#include "bw_gui_state.h"
 #include "bw_json.h"
 #include "bw_session.h"
 #include "bw_tab.h"
@@ -13,69 +14,29 @@
 #include <string.h>
 #include <time.h>
 
-typedef struct {
-    size_t cipher_idx;
-    bool is_tab_match;
-    int score;
-} tui_row_t;
-
-static void build_rows(const bw_vault_t *vault,
-                       const char *tab_url,
-                       const char *query,
-                       tui_row_t **out_rows,
-                       size_t *out_count) {
-    *out_rows = NULL;
-    *out_count = 0;
-    if (!vault || !vault->unlocked || vault->cipher_count == 0) return;
-
-    tui_row_t *rows = calloc(vault->cipher_count, sizeof(*rows));
-    if (!rows) return;
-    size_t n = 0;
-
-    if (query && query[0]) {
-        size_t *idx = NULL;
-        size_t cnt = bw_vault_search(vault, query, &idx);
-        for (size_t i = 0; i < cnt; i++) {
-            rows[n].cipher_idx = idx[i];
-            rows[n].is_tab_match = false;
-            rows[n].score = 0;
-            n++;
-        }
-        free(idx);
-    } else {
-        bool *seen = calloc(vault->cipher_count, sizeof(bool));
-        if (tab_url && tab_url[0]) {
-            bw_match_t *matches = NULL;
-            size_t mcnt = bw_vault_match_url(vault, tab_url, &matches);
-            for (size_t i = 0; i < mcnt; i++) {
-                rows[n].cipher_idx = matches[i].cipher_index;
-                rows[n].is_tab_match = true;
-                rows[n].score = matches[i].score;
-                if (seen) seen[matches[i].cipher_index] = true;
-                n++;
-            }
-            free(matches);
-        }
-        for (size_t i = 0; i < vault->cipher_count; i++) {
-            if (seen && seen[i]) continue;
-            rows[n].cipher_idx = i;
-            rows[n].is_tab_match = false;
-            rows[n].score = 0;
-            n++;
-        }
-        free(seen);
-    }
-
-    *out_rows = rows;
-    *out_count = n;
-}
-
-/* Rebuild the visible rows after the query, tab or vault changed, back at the top. */
-static void refresh_rows(const bw_vault_t *vault, const char *tab_url, const char *query,
-                         tui_row_t **rows, size_t *row_count, size_t *selected, size_t *scroll_top) {
+/* Rebuild the visible rows via shared bw_gui_state (with URL + window-title matching),
+   placing tab-matched rows first when no search query is active. */
+static void refresh_rows(const bw_vault_t *vault, const char *tab_url, const char *win_title,
+                         const char *query, gui_row_t **rows, size_t *row_count,
+                         size_t *selected, size_t *scroll_top) {
     free(*rows);
     *rows = NULL;
-    build_rows(vault, tab_url, query, rows, row_count);
+    *row_count = 0;
+    size_t match_cnt = 0;
+    bw_gui_build_rows(vault, tab_url, win_title, false, true, query, FILTER_ALL,
+                      rows, row_count, &match_cnt);
+    if ((!query || !query[0]) && *rows && *row_count > 1 && match_cnt > 0) {
+        gui_row_t *ordered = calloc(*row_count, sizeof(*ordered));
+        if (ordered) {
+            size_t k = 0;
+            for (size_t i = 0; i < *row_count; i++)
+                if ((*rows)[i].is_tab_match) ordered[k++] = (*rows)[i];
+            for (size_t i = 0; i < *row_count; i++)
+                if (!(*rows)[i].is_tab_match) ordered[k++] = (*rows)[i];
+            free(*rows);
+            *rows = ordered;
+        }
+    }
     *selected = 0;
     *scroll_top = 0;
 }
@@ -94,8 +55,7 @@ static void draw_bar(int y, int cols, int color_pair, const char *left, const ch
 
 int bw_tui_run(bw_vault_t *vault,
                bw_lb_conn_t *lb,
-               const char *db_path,
-               bw_sync_cb_t on_sync) {
+               const char *db_path) {
     initscr();
     cbreak();
     noecho();
@@ -126,11 +86,11 @@ int bw_tui_run(bw_vault_t *vault,
     bool reveal_pass = false;
     char status_msg[256] = "Ready. Press [Enter/a] Autofill, [u/p/t] Copy, [/] Search, [r] Refresh tab, [q] Quit.";
 
-    tui_row_t *rows = NULL;
+    gui_row_t *rows = NULL;
     size_t row_count = 0;
     size_t selected = 0;
     size_t scroll_top = 0;
-    build_rows(vault, tab.active_tab.url, query, &rows, &row_count);
+    refresh_rows(vault, tab.active_tab.url, tab.window_title, query, &rows, &row_count, &selected, &scroll_top);
 
     time_t last_tab_poll = time(NULL);
     bool running = true;
@@ -140,7 +100,7 @@ int bw_tui_run(bw_vault_t *vault,
         if ((now - last_tab_poll) >= 2) {
             if (bw_tab_tracker_refresh(&tab, &tab_src) && !search_mode) {
                 status_msg[0] = '\0';
-                refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
+                refresh_rows(vault, tab.active_tab.url, tab.window_title, query, &rows, &row_count, &selected, &scroll_top);
             }
             last_tab_poll = now;
         }
@@ -282,7 +242,7 @@ int bw_tui_run(bw_vault_t *vault,
                 search_mode = false;
                 query[0] = '\0';
                 status_msg[0] = '\0';
-                refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
+                refresh_rows(vault, tab.active_tab.url, tab.window_title, query, &rows, &row_count, &selected, &scroll_top);
             } else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
                 search_mode = false;
             } else if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) {
@@ -290,7 +250,7 @@ int bw_tui_run(bw_vault_t *vault,
                 if (ql > 0) {
                     query[ql - 1] = '\0';
                     status_msg[0] = '\0';
-                    refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
+                    refresh_rows(vault, tab.active_tab.url, tab.window_title, query, &rows, &row_count, &selected, &scroll_top);
                 }
             } else if (ch >= 32 && ch < 127) {
                 size_t ql = strlen(query);
@@ -298,7 +258,7 @@ int bw_tui_run(bw_vault_t *vault,
                     query[ql] = (char)ch;
                     query[ql + 1] = '\0';
                     status_msg[0] = '\0';
-                    refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
+                    refresh_rows(vault, tab.active_tab.url, tab.window_title, query, &rows, &row_count, &selected, &scroll_top);
                 }
             }
             continue;
@@ -325,7 +285,7 @@ int bw_tui_run(bw_vault_t *vault,
                 break;
             case 'r':
                 bw_tab_tracker_refresh(&tab, &tab_src);
-                refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
+                refresh_rows(vault, tab.active_tab.url, tab.window_title, query, &rows, &row_count, &selected, &scroll_top);
                 if (tab.active_tab.url)
                     snprintf(status_msg, sizeof(status_msg), "Refreshed active Ladybird tab.");
                 else
@@ -417,10 +377,9 @@ int bw_tui_run(bw_vault_t *vault,
                 }
                 break;
             case 's':
-                if (on_sync && vault->unlocked) {
-                    if (on_sync(vault, db_path, status_msg, sizeof(status_msg))) {
-                        /* keep the sync result on_sync wrote into status_msg */
-                        refresh_rows(vault, tab.active_tab.url, query, &rows, &row_count, &selected, &scroll_top);
+                if (vault->unlocked) {
+                    if (bw_session_sync(vault, db_path, status_msg, sizeof(status_msg))) {
+                        refresh_rows(vault, tab.active_tab.url, tab.window_title, query, &rows, &row_count, &selected, &scroll_top);
                     }
                 } else {
                     snprintf(status_msg, sizeof(status_msg), "Vault must be unlocked to sync.");

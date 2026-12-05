@@ -256,8 +256,6 @@ typedef enum {
     FIELD_ED_NOTES = 13
 } focus_field_t;
 
-#define GEN_HIST_MAX 6
-
 typedef struct {
     gui_screen_t screen;
     nav_tab_t nav;
@@ -486,14 +484,7 @@ static void regen_current(gui_state_t *g) {
         ? bw_generate_passphrase((size_t)g->gen_words, g->gen_sep, g->gen_cap, g->gen_num)
         : bw_generate_password((size_t)g->gen_len, g->gen_upper, g->gen_lower, g->gen_digits, g->gen_symbols);
     if (!pw) return;
-    if (g->gen_current[0]) {
-        for (size_t i = GEN_HIST_MAX - 1; i > 0; i--) {
-            memcpy(g->gen_history[i], g->gen_history[i - 1], sizeof(g->gen_history[0]));
-        }
-        snprintf(g->gen_history[0], sizeof(g->gen_history[0]), "%s", g->gen_current);
-        if (g->gen_hist_count < GEN_HIST_MAX) g->gen_hist_count++;
-    }
-    snprintf(g->gen_current, sizeof(g->gen_current), "%s", pw);
+    bw_gui_gen_push_history(g->gen_current, g->gen_history, &g->gen_hist_count, pw);
     bw_free_secret(pw);
     g->dirty_popup = true;
 }
@@ -1508,18 +1499,12 @@ static void gui_attempt_login(gui_state_t *g, bw_vault_t *vault, const bw_lb_con
     if (lres.status != BW_LOGIN_OK) {
         if (lres.status == BW_LOGIN_NEED_2FA) {
             bool retry = g->need_tfa;
-            int chosen = g->tfa_provider;
+            bool send_email = false;
             g->need_tfa = true;
             g->need_new_device_otp = false;
-            g->tfa_provider_count = lres.two_factor_provider_count > 4 ? 4 : lres.two_factor_provider_count;
-            for (size_t i = 0; i < g->tfa_provider_count; i++)
-                g->tfa_providers[i] = lres.two_factor_providers[i];
-            bool chosen_offered = false;
-            for (size_t i = 0; i < g->tfa_provider_count; i++) {
-                if (g->tfa_providers[i] == chosen) chosen_offered = true;
-            }
-            g->tfa_provider = (retry && chosen_offered) ? chosen
-                              : (g->tfa_provider_count > 0 ? g->tfa_providers[0] : 0);
+            bw_gui_2fa_apply_challenge(retry, lres.two_factor_providers, lres.two_factor_provider_count,
+                                       g->tfa_providers, &g->tfa_provider_count,
+                                       &g->tfa_provider, &send_email);
             bw_memzero(g->tfa_buf, sizeof(g->tfa_buf));
             focus_field(g, FIELD_2FA);
             char tmsg[160];
@@ -1527,7 +1512,7 @@ static void gui_attempt_login(gui_state_t *g, bw_vault_t *vault, const bw_lb_con
                      retry ? "That code was not accepted." : "Two-step login required.",
                      bw_2fa_provider_name(g->tfa_provider));
             set_status(g, tmsg, retry, false);
-            if (!retry && g->tfa_provider == 1) gui_trigger_email_2fa(g);
+            if (send_email) gui_trigger_email_2fa(g);
         } else if (lres.status == BW_LOGIN_NEED_NEW_DEVICE_OTP) {
             g->need_new_device_otp = true;
             g->need_tfa = false;
@@ -1673,9 +1658,7 @@ static void do_autofill_selected(gui_state_t *g, const bw_vault_t *vault,
 
     if (g->embedded && bw_x11_has_xtest(x11)) {
         /* Refuse to XTEST-type into a blank/New Tab page so plaintext password never lands in URL bar */
-        if ((g->tab.window_title && (strcmp(g->tab.window_title, "New Tab - Ladybird") == 0 ||
-                                     strcmp(g->tab.window_title, "Ladybird") == 0)) ||
-            (g->tab.active_tab.url && strncmp(g->tab.active_tab.url, "about:", 6) == 0)) {
+        if (!bw_gui_xtest_safe_for_tab(g->tab.window_title, g->tab.active_tab.url)) {
             set_status(g, "Navigate to a login page & click the username box first.", true, false);
             return;
         }

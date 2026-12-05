@@ -12,7 +12,9 @@ All notable changes to **ladybird-bitwarden-filc** are documented in this file.
 - **Headless GUI state module (`src/bw_gui_state.c`):** Split X11-free UTF-8 text editing, vault row building/filtering, detail-pane field projection, embedded geometry layout, two-click delete confirmation, editor truncation preservation, and clipboard/auto-lock timer expiry out of `src/bw_gui.c`.
 - **Deep `bw_ladybird` transport seam & `bw_clipboard` (`src/bw_ladybird.c`, `src/bw_clipboard.c`):** Added an injectable WebDriver HTTP transport seam for in-memory DOM/autofill tests, absorbed TOTP-aware `bw_lb_autofill_cipher()` across GUI/TUI/CLI, and relocated `bw_clipboard_copy()` into `src/bw_clipboard.c`.
 - **Deep `bw_watch` supervisor (`src/bw_watch.c`):** Extracted the watcher attach/detach/takeover/window-switch state machine from `src/main.c` behind an injectable `bw_watch_host_t` seam.
-- **Internal connected-fd seams (`src/bw_atspi.c`, `src/bw_x11.c`):** Added `bw_atspi_connect_fd()` and `bw_x11_connect_fd()` so wire-protocol handshakes can be tested deterministically over local `socketpair(AF_UNIX)` peers.
+- **Internal connected-fd & transport seams (`src/bw_atspi.c`, `src/bw_x11.c`, `src/bw_ladybird.c`, `src/bw_api.c`):** Added `bw_atspi_connect_fd()`, `bw_x11_connect_fd()`, `bw_lb_connect_devtools_fd()`, and `bw_api_set_http_transport()` (with pure-C23 percent-encoding) so D-Bus, X11, DevTools RDP, and Bitwarden HTTP flows are deterministically testable in-process.
+- **TUI unification (`src/bw_tui.c`, `src/bw_tui.h`):** Unified TUI row projection onto `bw_gui_state` (restoring window-title fallback matching) and deleted the single-adapter `on_sync` callback in favor of calling `bw_session_sync()` directly.
+- **Headless GUI controller workflows (`src/bw_gui_state.c`):** Extracted the XTEST blank/`about:` safety guard, 2FA provider challenge selection, and password generator history ring out of `src/bw_gui.c`.
 - **Repository tooling & docs:** Added `AGENTS.md`, `CODING_STANDARDS.md`, `.gitignore`, and `.gitattributes` (marking generated `src/bw_psl_data.c` as `linguist-generated=true -diff`).
 
 ### Added

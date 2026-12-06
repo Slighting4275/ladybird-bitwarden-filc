@@ -21,9 +21,15 @@ typedef struct {
     bw_symkey_t key;
 } bw_keyhold_rec_t;
 
+typedef enum {
+    BW_KH_RECV_ERR = -1,
+    BW_KH_RECV_TIMEOUT = 0,
+    BW_KH_RECV_OK = 1
+} bw_keyhold_recv_t;
+
 /* Low-level framing (retained for tests and internal use). */
 bool bw_keyhold_send(int fd, const bw_keyhold_rec_t *rec);
-int bw_keyhold_recv(int fd, bw_keyhold_rec_t *rec, int timeout_ms);
+bw_keyhold_recv_t bw_keyhold_recv(int fd, bw_keyhold_rec_t *rec, int timeout_ms);
 void bw_keyhold_clear(bw_keyhold_rec_t *rec);
 
 /* Makes this process undumpable (no core dumps, no same-user ptrace or /proc/pid/mem). */

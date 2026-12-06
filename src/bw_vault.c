@@ -633,6 +633,11 @@ static int uri_match_score_in(const bw_vault_t *v, const char *page_url, const c
 
     parsed_url_t pu, cu;
     if (!parse_url(page_url, &pu) || !parse_url(cipher_uri, &cu)) return 0;
+    /* Mobile app URI schemes (androidapp://, iosapp://) never match web pages. */
+    if ((strcasecmp(cu.scheme, "androidapp") == 0 || strcasecmp(cu.scheme, "iosapp") == 0) &&
+        strcasecmp(pu.scheme, cu.scheme) != 0) {
+        return 0;
+    }
     normalize_host(pu.host);
     normalize_host(cu.host);
 

@@ -1983,7 +1983,7 @@ int bw_gui_run(bw_vault_t *vault, bw_lb_conn_t *lb, const bw_gui_opts_t *opts) {
                 lock_now(&g, vault, x11, "Vault auto-locked due to inactivity.");
             }
         }
-        if (lb && lb->mode == BW_LB_NONE && opts->auto_attach_devtools && (now - last_dt_retry) >= 3) {
+        if (!g.atspi && lb && lb->mode == BW_LB_NONE && opts->auto_attach_devtools && (now - last_dt_retry) >= 3) {
             last_dt_retry = now;
             if (bw_lb_connect_devtools(lb, "127.0.0.1",
                                        opts->devtools_port ? opts->devtools_port : BW_DEFAULT_DEVTOOLS_PORT)) {

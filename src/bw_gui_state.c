@@ -106,6 +106,32 @@ static bool cipher_passes_filter(const bw_cipher_t *c, vault_filter_t f) {
     }
 }
 
+static size_t append_tab_matches(const bw_vault_t *vault,
+                                 const char *tab_url,
+                                 const char *window_title,
+                                 bool emit_rows,
+                                 gui_row_t *rows,
+                                 bool *seen,
+                                 size_t *out_match_count) {
+    bw_match_t *m = NULL;
+    size_t mc = 0;
+    if (tab_url && tab_url[0]) mc = bw_vault_match_url(vault, tab_url, &m);
+    else if (window_title && window_title[0]) mc = bw_vault_match_title(vault, window_title, &m);
+    size_t n = 0;
+    for (size_t i = 0; i < mc; i++) {
+        if (seen) seen[m[i].cipher_index] = true;
+        if (out_match_count) (*out_match_count)++;
+        if (emit_rows) {
+            rows[n].cipher_idx = m[i].cipher_index;
+            rows[n].is_tab_match = true;
+            rows[n].score = m[i].score;
+            n++;
+        }
+    }
+    free(m);
+    return n;
+}
+
 void bw_gui_build_rows(const bw_vault_t *vault,
                        const char *tab_url,
                        const char *window_title,
@@ -124,26 +150,8 @@ void bw_gui_build_rows(const bw_vault_t *vault,
     bool *is_match = calloc(vault->cipher_count, sizeof(bool));
     gui_row_t *rows = calloc(vault->cipher_count, sizeof(*rows));
     if (!rows) { free(is_match); return; }
-    size_t n = 0;
-
-    bw_match_t *m = NULL;
-    size_t mc = 0;
-    if (tab_url && tab_url[0]) {
-        mc = bw_vault_match_url(vault, tab_url, &m);
-    } else if (window_title && window_title[0]) {
-        mc = bw_vault_match_title(vault, window_title, &m);
-    }
-    for (size_t i = 0; i < mc; i++) {
-        if (is_match) is_match[m[i].cipher_index] = true;
-        (*out_tab_match_count)++;
-        if (nav_is_tab) {
-            rows[n].cipher_idx = m[i].cipher_index;
-            rows[n].is_tab_match = true;
-            rows[n].score = m[i].score;
-            n++;
-        }
-    }
-    free(m);
+    size_t n = append_tab_matches(vault, tab_url, window_title, nav_is_tab,
+                                  rows, is_match, out_tab_match_count);
 
     if (nav_is_vault) {
         size_t *idx = NULL;
@@ -184,20 +192,7 @@ void bw_gui_build_tui_rows(const bw_vault_t *vault,
     bool *seen = calloc(vault->cipher_count, sizeof(bool));
     gui_row_t *rows = calloc(vault->cipher_count, sizeof(*rows));
     if (!rows) { free(seen); return; }
-    size_t n = 0;
-
-    bw_match_t *m = NULL;
-    size_t mc = 0;
-    if (tab_url && tab_url[0]) mc = bw_vault_match_url(vault, tab_url, &m);
-    else if (window_title && window_title[0]) mc = bw_vault_match_title(vault, window_title, &m);
-    for (size_t i = 0; i < mc; i++) {
-        rows[n].cipher_idx = m[i].cipher_index;
-        rows[n].is_tab_match = true;
-        rows[n].score = m[i].score;
-        if (seen) seen[m[i].cipher_index] = true;
-        n++;
-    }
-    free(m);
+    size_t n = append_tab_matches(vault, tab_url, window_title, true, rows, seen, NULL);
 
     for (size_t i = 0; i < vault->cipher_count; i++) {
         if (seen && seen[i]) continue;

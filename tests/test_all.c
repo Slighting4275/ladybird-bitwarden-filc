@@ -1210,16 +1210,16 @@ static void test_key_handoff(void) {
     bw_generate_symkey(&out.key);
     CHECK(bw_keyhold_send(sv[0], &out), "send key record");
     bw_keyhold_rec_t in;
-    CHECK(bw_keyhold_recv(sv[1], &in, 1000) == 1 && in.has_key && in.timeout_min == 15 &&
+    CHECK(bw_keyhold_recv(sv[1], &in, 1000) == BW_KH_RECV_OK && in.has_key && in.timeout_min == 15 &&
           memcmp(in.key.enc_key, out.key.enc_key, BW_KEY_LEN) == 0 &&
           memcmp(in.key.mac_key, out.key.mac_key, BW_KEY_LEN) == 0, "key record round-trips");
     bw_keyhold_rec_t none = { .has_key = false, .timeout_min = 0 };
-    CHECK(bw_keyhold_send(sv[0], &none) && bw_keyhold_recv(sv[1], &in, 1000) == 1 && !in.has_key &&
+    CHECK(bw_keyhold_send(sv[0], &none) && bw_keyhold_recv(sv[1], &in, 1000) == BW_KH_RECV_OK && !in.has_key &&
           !in.key.valid, "lock record carries no key");
-    CHECK(bw_keyhold_recv(sv[1], &in, 50) == 0, "no record pending");
-    CHECK(send(sv[0], "junk", 4, 0) == 4 && bw_keyhold_recv(sv[1], &in, 1000) == -1, "malformed record rejected");
+    CHECK(bw_keyhold_recv(sv[1], &in, 50) == BW_KH_RECV_TIMEOUT, "no record pending");
+    CHECK(send(sv[0], "junk", 4, 0) == 4 && bw_keyhold_recv(sv[1], &in, 1000) == BW_KH_RECV_ERR, "malformed record rejected");
     close(sv[0]);
-    CHECK(bw_keyhold_recv(sv[1], &in, 1000) == -1, "closed peer reported");
+    CHECK(bw_keyhold_recv(sv[1], &in, 1000) == BW_KH_RECV_ERR, "closed peer reported");
     close(sv[1]);
 
     /* Key-only unlock of a saved vault */
@@ -1770,6 +1770,10 @@ static void test_round3_deepenings(void) {
     bw_gui_build_tui_rows(&tv, "https://github.com/login", NULL, "", &trows, &trows_n);
     CHECK(trows_n == 2 && trows[0].cipher_idx == 1 && trows[0].score > trows[1].score,
           "gui_state: TUI row projection ranks exact match above base domain");
+    CHECK(bw_uri_match_score("https://example.com/", "androidapp://example.com", BW_URI_MATCH_DOMAIN) == 0,
+          "non-web androidapp:// scheme does not match https://");
+    CHECK(bw_uri_match_score("https://example.com/", "iosapp://example.com", BW_URI_MATCH_DOMAIN) == 0,
+          "non-web iosapp:// scheme does not match https://");
     free(trows);
     tv.ciphers = NULL; tv.cipher_count = 0;
     bw_vault_free(&tv);

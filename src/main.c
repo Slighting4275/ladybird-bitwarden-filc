@@ -263,6 +263,7 @@ static int cmd_install(const char *self_exe) {
                 "X-GNOME-Autostart-enabled=true\n",
                 abs_self);
             fclose(af);
+            remove(svc_path); /* avoid leaving an unused systemd unit on non-systemd distros */
             printf("Installed XDG autostart entry for non-systemd sessions: %s\n", auto_path);
         } else {
             printf("Wrote %s (or start manually with: %s watch)\n", svc_path, abs_self);
@@ -505,7 +506,7 @@ static void print_usage(void) {
         "ladybird-bw %s — Bitwarden extension for Ladybird browser (100%% Fil-C / filcc C23)\n\n"
         "Usage:\n"
         "  ladybird-bw                                  Attach Bitwarden extension to Ladybird in background\n"
-        "  ladybird-bw install                          Auto-start with Ladybird & auto-stop on exit (systemd + launcher)\n"
+        "  ladybird-bw install                          Auto-start with Ladybird & auto-stop on exit (systemd/XDG autostart + launcher)\n"
         "  ladybird-bw uninstall                        Remove auto-start service and restore default launcher\n"
         "  ladybird-bw watch                            Run auto-attach/auto-stop supervisor loop\n"
         "  ladybird-bw stop                             Detach and stop the running background extension\n"

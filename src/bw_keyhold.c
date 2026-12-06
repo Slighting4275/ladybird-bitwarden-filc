@@ -44,20 +44,20 @@ bool bw_keyhold_send(int fd, const bw_keyhold_rec_t *rec) {
     return w == (ssize_t)KH_LEN;
 }
 
-int bw_keyhold_recv(int fd, bw_keyhold_rec_t *rec, int timeout_ms) {
+bw_keyhold_recv_t bw_keyhold_recv(int fd, bw_keyhold_rec_t *rec, int timeout_ms) {
     bw_keyhold_clear(rec);
-    if (fd < 0 || !rec) return -1;
+    if (fd < 0 || !rec) return BW_KH_RECV_ERR;
     struct pollfd p = { .fd = fd, .events = POLLIN };
     int pr;
     do { pr = poll(&p, 1, timeout_ms); } while (pr < 0 && errno == EINTR);
-    if (pr == 0) return 0;
-    if (pr < 0 || (p.revents & (POLLERR | POLLNVAL))) return -1;
-    if (!(p.revents & POLLIN)) return (p.revents & POLLHUP) ? -1 : 0;
+    if (pr == 0) return BW_KH_RECV_TIMEOUT;
+    if (pr < 0 || (p.revents & (POLLERR | POLLNVAL))) return BW_KH_RECV_ERR;
+    if (!(p.revents & POLLIN)) return (p.revents & POLLHUP) ? BW_KH_RECV_ERR : BW_KH_RECV_TIMEOUT;
 
     uint8_t buf[KH_LEN + 1];
     ssize_t r;
     do { r = recv(fd, buf, sizeof(buf), 0); } while (r < 0 && errno == EINTR);
-    int rc = -1;
+    bw_keyhold_recv_t rc = BW_KH_RECV_ERR;
     if (r == (ssize_t)KH_LEN && memcmp(buf, KH_MAGIC, 4) == 0 && buf[4] <= 1) {
         rec->has_key = buf[4] == 1;
         rec->timeout_min = (int)get32(buf + 5);
@@ -67,7 +67,7 @@ int bw_keyhold_recv(int fd, bw_keyhold_rec_t *rec, int timeout_ms) {
             rec->key.has_mac_key = true;
             rec->key.valid = true;
         }
-        rc = 1;
+        rc = BW_KH_RECV_OK;
     }
     bw_memzero(buf, sizeof(buf));
     return rc;
@@ -98,14 +98,14 @@ void bw_keyhold_holder_drain(bw_keyhold_holder_t *h) {
     if (!h || h->sock_fd < 0) return;
     for (;;) {
         bw_keyhold_rec_t rec;
-        int r = bw_keyhold_recv(h->sock_fd, &rec, 0);
-        if (r == 1) {
+        bw_keyhold_recv_t r = bw_keyhold_recv(h->sock_fd, &rec, 0);
+        if (r == BW_KH_RECV_OK) {
             bw_keyhold_clear(&h->held);
             h->held = rec;
             bw_keyhold_clear(&rec);
             continue;
         }
-        if (r < 0) {
+        if (r == BW_KH_RECV_ERR) {
             close(h->sock_fd);
             h->sock_fd = -1;
         }
@@ -144,7 +144,7 @@ bool bw_keyhold_adopt(int fd, bw_vault_t *vault, const char *db_path) {
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     bw_keyhold_rec_t rec;
     bool unlocked = false;
-    if (bw_keyhold_recv(fd, &rec, 2000) == 1 && rec.has_key) {
+    if (bw_keyhold_recv(fd, &rec, 2000) == BW_KH_RECV_OK && rec.has_key) {
         char kerr[128] = {0};
         if (bw_session_unlock_with_key(vault, db_path, &rec.key, kerr, sizeof(kerr))) {
             unlocked = true;

@@ -229,14 +229,26 @@ static int cmd_install(const char *self_exe) {
                 fprintf(df,
                     "[Desktop Entry]\n"
                     "Name=Ladybird\n"
+                    "GenericName=Web Browser\n"
                     "Comment=Ladybird Web Browser with Bitwarden (Fil-C)\n"
-                    "Exec=%s %%u\n"
-                    "Icon=ladybird\n"
+                    "Exec=%s %%U\n"
+                    "Icon=org.ladybird.Ladybird\n"
+                    "DBusActivatable=false\n"
                     "Type=Application\n"
                     "Categories=Network;WebBrowser;\n"
-                    "MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;\n",
-                    bin_dst);
+                    "StartupNotify=false\n"
+                    "MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;\n"
+                    "Actions=new-window;new-private-window;\n\n"
+                    "[Desktop Action new-window]\n"
+                    "Name=New Window\n"
+                    "Exec=%s --new-window\n\n"
+                    "[Desktop Action new-private-window]\n"
+                    "Name=New Private Window\n"
+                    "Exec=%s --new-window --private\n",
+                    bin_dst, bin_dst, bin_dst);
                 fclose(df);
+                const char *udd_cmd[] = { "update-desktop-database", app_dir, NULL };
+                run_exec_wait(udd_cmd);
             }
         }
     }

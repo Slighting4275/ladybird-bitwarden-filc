@@ -4,7 +4,7 @@ Judgement-call standards for code review. Mechanical rules (pure Fil-C C23 file 
 
 ## Security & Secrets
 - **Undumpable processes:** Keep `bw_keyhold_harden_process()` active for every command path that can hold vault keys in memory.
-- **Zero on every exit:** Wipe key material, master passwords, decrypted secrets, and IPC key buffers with `bw_memzero()` / `bw_free_secret()` on both success and error paths.
+- **Zero on every exit:** Wipe key material, master passwords, decrypted secrets, and IPC key buffers with `bw_memzero()` / `bw_free_secret()` on both success and error paths, and zero vacated trailing bytes after shifting secret buffers in place.
 - **Memory-only session keys:** Hold the unlocked vault key in RAM only (`bw_keyhold.c`); persist only encrypted blobs to the `0600` SQLite store.
 
 ## Browser & Tab State

@@ -45,7 +45,7 @@ filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -We
 Logins are matched to the page with Bitwarden's URI match rules (Base domain, Host, Starts With, Exact, Regex, Never), following `bitwarden/clients`:
 
 - **Base domain** uses the full Mozilla Public Suffix List, private section included, so `alice.github.io` and `bob.github.io` are different sites (`src/bw_psl.c`).
-- `script.google.com` never matches `google.com` logins.
+- `script.google.com` never matches `google.com` logins, and mobile app URI schemes (`androidapp://`, `iosapp://`) never match web pages.
 - Hostnames are compared in ASCII ("punycode") form (`src/bw_idna.c`), so `测试.com` matches `xn--0zwm56d.com`.
 - **Equivalent domains** (yours and Bitwarden's global list, e.g. google.com = youtube.com) come from the vault sync.
 - **Default URI match** for URIs with no rule of their own: Settings → *Default URI Match Detection*, unless your organization's policy sets it.
@@ -71,11 +71,11 @@ filcc -std=c23 -O2 -Wall -Wextra -Werror tools/gen_psl.c src/bw_idna.c -o gen_ps
 ## Auto-Start With Ladybird & Auto-Stop On Exit
 
 ```sh
-./ladybird-bw install     # Enables systemd --user watcher + pure-C23 Ladybird launcher
-./ladybird-bw uninstall   # Removes auto-start service and restores default launcher
+./ladybird-bw install     # Enables systemd --user watcher (or XDG Autostart fallback) + pure-C23 Ladybird launcher
+./ladybird-bw uninstall   # Removes watcher service/autostart and wrapper launcher
 ```
 
-## Test Suite (Pure `filcc` C23 Unit + Live Ladybird + Live X11 GUI)
+## Test Suite (254 Pure `filcc` C23 Assertions: Unit + In-Process Seams + Live E2E)
 
 ```sh
 filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -Werror \
@@ -93,12 +93,12 @@ filcc -std=c23 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O2 -Wall -Wextra -We
 | `src/bw_keyhold.c` | Memory-only session key handoff over `AF_UNIX` `SOCK_SEQPACKET` (watcher holder + child adoption/reporting + undumpable hardening) |
 | `src/bw_instance.c` | Single-instance coordination: XDG state directory, atomic pidfile takeover/release, detach markers, bounded child stop, executable discovery |
 | `src/bw_watch.c` | Deep watcher supervisor: attach, detach, takeover, window-switch, and keyhold expiry behind an injectable host seam |
-| `src/bw_gui_state.c` | Headless GUI state & actions: UTF-8 text editing, row filtering, detail projection, embedded geometry, delete confirm, truncation preservation, timers |
+| `src/bw_gui_state.c` | Headless GUI/TUI state & workflows: UTF-8 editing (with secret-tail zeroing), score-ranked row filtering, detail projection, embedded geometry, delete confirm, XTEST blank-tab guard, 2FA selection, generator history, timers |
 | `src/bw_clipboard.c` | Cross-display CLI/TUI clipboard helper (`wl-copy`, `xclip`, `xsel`, OSC 52) |
 | `src/bw_gui.c` / `src/bw_x11.c` / `src/bw_ttf.c` | Pure-C23 X11 wire-protocol toolbar shield, dropdown popup, software renderer, and TTF text |
 | `src/bw_atspi.c` / `src/bw_ladybird.c` | Pure-C23 D-Bus AT-SPI address-bar client + optional WebDriver/DevTools fallback |
 | `src/bw_vault.c` / `src/bw_psl.c` / `src/bw_idna.c` | Vault decryption (including per-item cipher keys) and official Bitwarden URI matching |
-| `src/bw_crypto.c` / `src/bw_store.c` / `src/bw_api.c` / `src/bw_json.c` | PBKDF2/Argon2id/AES-CBC-HMAC/RSA-OAEP crypto, `0600` SQLite store, Bitwarden HTTPS client, JSON parser |
+| `src/bw_crypto.c` / `src/bw_store.c` / `src/bw_api.c` / `src/bw_json.c` | PBKDF2/Argon2id/AES-CBC-HMAC/RSA-OAEP crypto, `0600` SQLite store, Bitwarden HTTPS client (with pure-C23 percent-encoding & HTTP transport seam), JSON parser |
 
 See [CHANGELOG.md](CHANGELOG.md) for the full release history.
 
